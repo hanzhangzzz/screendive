@@ -18,7 +18,7 @@ describe('screendive single-package DSH bundle contract', () => {
       dsh: { bundle: { patch: string } }
     }
     expect(pkgJson.name).toBe('screendive')
-    expect(pkgJson.bin.screendive).toBe('./lib/cli.js')
+    expect(pkgJson.bin.screendive).toBe('lib/cli.js')
     expect(pkgJson.dsh.bundle.patch).toBe('./cordis.patch.yml')
 
     const patchYml = readFileSync(resolve(rootDir, 'cordis.patch.yml'), 'utf8')

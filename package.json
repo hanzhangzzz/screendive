@@ -21,7 +21,7 @@
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "bin": {
-    "screendive": "./lib/cli.js"
+    "screendive": "lib/cli.js"
   },
   "exports": {
     ".": {
