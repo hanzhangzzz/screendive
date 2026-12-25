@@ -1,8 +1,8 @@
 import { PassThrough } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { MCP_TOOLS, ScreendiveMcpServer } from '../src/index.ts'
+import { MCP_TOOLS, ScreendiveMcpServer } from '../src/mcp.ts'
 
-describe('ScreendiveMcpServer', () => {
+describe('ScreendiveMcpServer (single-package MCP entry)', () => {
   it('handles initialize, tools/list, screendive_apps, and screendive_stop over NDJSON stdio', async () => {
     const server = new ScreendiveMcpServer()
     const input = new PassThrough()
@@ -33,7 +33,7 @@ describe('ScreendiveMcpServer', () => {
       await new Promise((r) => setTimeout(r, 900))
 
       expect(replies.length).toBe(4)
-      expect((replies[0].result as { serverInfo: { name: string } }).serverInfo.name).toBe('screendive-mcp')
+      expect((replies[0].result as { serverInfo: { name: string } }).serverInfo.name).toBe('screendive')
       expect((replies[1].result as { tools: unknown[] }).tools.length).toBe(MCP_TOOLS.length)
 
       const appsContent = (replies[2].result as { content: Array<{ text: string }> }).content[0].text

@@ -1,78 +1,63 @@
 # Screendive
 
-**An open-source alternative to OpenAI Skydive for DeepSeek Harness (DSH) & MCP.**
+**An open-source alternative to OpenAI Skydive — one package for DeepSeek Harness (DSH) & MCP.**
 
 Operate **any** installed desktop application on macOS—including closed, custom-rendered apps without APIs or CLIs such as **CapCut / Jianying Pro (剪映专业版)**, **Excel**, **Blender**, and native desktop messengers—with smooth visible cursor trajectories, high-precision visual grounding (~5px median error), instant mouse-move yield, and a hardware-level `Double-Esc` emergency stop.
 
-## Why Screendive?
+## One-Command Install
 
-Traditional computer-use tools break down on real-world desktop apps:
-- **Accessibility-only agents fail on custom canvases**: QtQuick, Metal, OpenGL, and game/video-timeline UIs expose empty trees or fake `AXPress` callbacks.
-- **Full-screen downsampled screenshots miss dense icons**: Compressing a Retina or tall window into a 640k pixel budget drops accuracy on 24×24 toolbar buttons below 15%.
-- **One-action-per-screenshot loops feel sluggish**: Waiting 4–6 seconds between every click makes 20-step tasks unbearable.
+**One single package (`screendive`) works everywhere—no Xcode compilation or multi-package setup required:**
 
-**Screendive** combines a **~145 KB native Swift driver** with **high-resolution batch visual grounding** and **action chunking**:
-1. **Per-App Native Window Capture (`ScreenCaptureKit`)**: Captures the target app's live window union (including modal export/file dialogs) at crisp logical resolution + sub-millisecond `64×64` frame-diff calculation.
-2. **Decoupled Brain & Eyes**: Keep your favorite reasoning model (e.g., `DeepSeek` inside DSH, `Claude`, `Codex`) as the planner while routing dense UI localization to fast open-weights grounding models (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`, achieving **92.9% hit rate / 5.0px median error** on Jianying Pro 11.8).
-3. **Skydive-Grade Control & Safety HUD**:
-   - Non-activating translucent top HUD pill showing live step status;
-   - **Pointer Quiet Period**: Touching your physical mouse immediately pauses AI cursor dispatch so you never fight for the cursor;
-   - **Double-Esc Kill Switch**: Double-tapping `Esc` halts in-flight drags/keys at the `CGEventTap` level;
-   - **Frame-Diff Loop Breaker**: Automatically detects no-op clicks and breaks repetitive VLM hallucinations.
-
-## Packages
-
-| Package | Description |
-|---|---|
-| [`screendive`](./packages/screendive) | Core TypeScript engine + native macOS driver (`ScreenCaptureKit`, HUD, smooth `click`/`drag`/`scroll`/`key`, batch VLM grounding, frame-diff breaker). |
-| [`dsh-screendive`](./packages/dsh-screendive) | Native bundle plugin for **DeepSeek Harness (DSH)**. |
-| [`screendive-mcp`](./packages/screendive-mcp) | Standard stdio **Model Context Protocol (MCP)** server for Claude Code, Codex, Cursor, OpenCode, and any MCP client. |
-
-## Quick Start
-
-### 1. Environment Variables (Optional High-Precision Grounding)
-
-Screendive works out of the box with normalized coordinates (`0..1000`), and unlocks high-precision semantic `target` grounding when pointed at any OpenAI-compatible VLM endpoint (such as DashScope / Bailian, OpenRouter, or a local `mlx_vlm` / `vLLM` server running `Qwen3-VL`):
+### DeepSeek Harness (DSH)
 
 ```bash
-# Domestic low-latency DashScope (recommended in CN) or OpenRouter / local vLLM:
-export SCREENDIVE_VLM_API_KEY="your-api-key"
-export SCREENDIVE_VLM_BASE_URL="https://dashscope.aliyuncs.com/compatible-mode/v1" # or https://openrouter.ai/api/v1
-export SCREENDIVE_VLM_MODEL="qwen3-vl-30b-a3b-instruct" # or qwen/qwen3-vl-30b-a3b-instruct
+cd ~/.dsh/profiles/web && pnpm add screendive
 ```
 
-### 2. Use in DeepSeek Harness (DSH)
+### Claude Code
 
 ```bash
-cd ~/.dsh/profiles/web
-pnpm add dsh-screendive
+claude mcp add screendive -- npx -y screendive
 ```
 
-### 3. Use as an MCP Server (Claude Code / Codex / Cursor)
+### Codex / Cursor / OpenCode (MCP JSON)
 
 ```json
 {
   "mcpServers": {
     "screendive": {
       "command": "npx",
-      "args": ["-y", "screendive-mcp"],
-      "env": {
-        "SCREENDIVE_VLM_API_KEY": "your-api-key",
-        "SCREENDIVE_VLM_BASE_URL": "https://openrouter.ai/api/v1",
-        "SCREENDIVE_VLM_MODEL": "qwen/qwen3-vl-30b-a3b-instruct"
-      }
+      "args": ["-y", "screendive"]
     }
   }
 }
 ```
 
-## Development
+### Check Permissions & Environment
 
 ```bash
-pnpm install
-pnpm run build:driver
-pnpm run typecheck && pnpm run test && pnpm run build
+npx -y screendive doctor
 ```
+
+### Optional: High-Precision Semantic VLM Grounding
+
+Screendive supports normalized `0..1000` coordinates out of the box, and unlocks single-roundtrip batch semantic `target` grounding (~5px median accuracy on dense 24×24 icons) when pointed at an OpenAI-compatible VLM endpoint (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`):
+
+```bash
+# Domestic low-latency DashScope (auto-detected via DASHSCOPE_API_KEY) or OpenRouter / local vLLM:
+export DASHSCOPE_API_KEY="your-key"
+# Or custom endpoint:
+export SCREENDIVE_VLM_API_KEY="your-key"
+export SCREENDIVE_VLM_BASE_URL="https://openrouter.ai/api/v1"
+export SCREENDIVE_VLM_MODEL="qwen/qwen3-vl-30b-a3b-instruct"
+```
+
+## Why Screendive?
+
+- **Works on closed, custom-rendered apps**: Bypasses broken `AXPress` callbacks on QtQuick/Metal/OpenGL canvases (like Jianying Pro timelines) via calibrated physical pointer interpolation, dwell-drags, and menu shortcuts.
+- **High-resolution per-app capture (`ScreenCaptureKit`)**: Captures the target app's live window union (including modal export/file dialogs) + `<0.5ms` `64×64` grayscale frame-diff.
+- **Action Chunking**: Executes 1–6 ordered steps per turn and returns an automatic post-action verification screenshot.
+- **Skydive-grade safety**: Non-activating translucent top HUD pill, **Pointer Quiet Period** (touch your physical mouse to pause AI immediately), **Double-Esc emergency stop**, and **Frame-Diff Loop Breaker**.
 
 ## License
 

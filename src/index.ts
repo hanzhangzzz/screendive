@@ -8,9 +8,9 @@ import {
   ScreendiveEngine,
   type ScreendiveAction,
   type WindowObservation,
-} from 'screendive'
+} from './core/index.ts'
 
-export const name = 'dsh-screendive'
+export const name = 'screendive'
 export const inject = ['tools', 'systemPrompt', 'attachments']
 
 export interface Config {
@@ -91,7 +91,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.effect(function* () {
     yield () => void engine.dispose()
-  }, 'dsh-screendive')
+  }, 'screendive')
 
   const timeoutMs = config.timeoutMs ?? 90_000
   ctx.systemPrompt.section({

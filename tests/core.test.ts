@@ -5,7 +5,7 @@ import {
   parseBatchPointsFromText,
   resolveVlmEndpoint,
   ScreendiveEngine,
-} from '../src/index.ts'
+} from '../src/core/index.ts'
 
 describe('AccessPolicy', () => {
   it('blocks built-in credential managers by default', () => {

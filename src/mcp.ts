@@ -4,7 +4,7 @@ import {
   type ScreendiveAction,
   type ScreendiveConfig,
   type WindowObservation,
-} from 'screendive'
+} from './core/index.ts'
 
 export interface JsonRpcRequest {
   readonly jsonrpc: '2.0'
@@ -150,7 +150,7 @@ export class ScreendiveMcpServer {
                 tools: {},
               },
               serverInfo: {
-                name: 'screendive-mcp',
+                name: 'screendive',
                 version: '0.1.0',
               },
             },

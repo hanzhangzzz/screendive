@@ -1,15 +1,88 @@
 {
-  "name": "screendive-monorepo",
-  "private": true,
+  "name": "screendive",
+  "version": "0.1.0",
+  "description": "Open-source OpenAI Skydive alternative for DeepSeek Harness (DSH) & MCP — one-command macOS desktop computer use with high-precision visual grounding, smooth cursor trajectories, and Double-Esc safety stop",
+  "keywords": [
+    "skydive",
+    "open-skydive",
+    "skydive-alternative",
+    "screendive",
+    "computer-use",
+    "cua",
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "mcp",
+    "mcp-server",
+    "macos",
+    "gui-agent"
+  ],
   "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "bin": {
+    "screendive": "./lib/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./core": {
+      "types": "./lib/core.d.ts",
+      "default": "./lib/core.js"
+    },
+    "./mcp": {
+      "types": "./lib/mcp.d.ts",
+      "default": "./lib/mcp.js"
+    }
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "cordis.patch.yml",
+    "bin/screendive-macos",
+    "native/macos/driver.swift",
+    "lib"
+  ],
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
   },
+  "os": [
+    "darwin"
+  ],
+  "license": "MIT",
+  "author": "huajuan404",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hanzhangzzz/screendive.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hanzhangzzz/screendive/issues"
+  },
   "scripts": {
-    "build:driver": "mkdir -p packages/screendive/bin && swiftc -O packages/screendive/native/macos/driver.swift -o packages/screendive/bin/screendive-macos",
-    "build": "pnpm run build:driver && tsdown --config packages/screendive/tsdown.config.ts && tsdown --config packages/dsh-screendive/tsdown.config.ts && tsdown --config packages/screendive-mcp/tsdown.config.ts",
-    "typecheck": "tsc --noEmit -p packages/screendive/tsconfig.json && tsc --noEmit -p packages/dsh-screendive/tsconfig.json && tsc --noEmit -p packages/screendive-mcp/tsconfig.json",
+    "build:driver": "mkdir -p bin && swiftc -O native/macos/driver.swift -o bin/screendive-macos",
+    "build": "pnpm run build:driver && tsdown --config tsdown.config.ts",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "link:../deepseek-harness/vendor/cordis",

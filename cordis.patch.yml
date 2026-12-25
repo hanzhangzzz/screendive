@@ -1,0 +1,7 @@
+# DeepSeek Harness single-package bundle patch for screendive
+
+- insert:
+    - id: screendive
+      name: screendive
+      config:
+        maxDimension: 1344
