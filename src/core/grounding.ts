@@ -88,7 +88,27 @@ export function parseBatchPointsFromText(raw: string, expectedCount: number): No
   if (start === -1 || end === -1 || end <= start) {
     throw new Error(`VLM grounding reply missing JSON object: ${raw.slice(0, 140)}`)
   }
-  const obj = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>
+  let slice = cleaned.slice(start, end + 1)
+  let obj: Record<string, unknown>
+  try {
+    obj = JSON.parse(slice) as Record<string, unknown>
+  } catch {
+    // Handle occasional extra trailing '}' emitted by VLMs such as `{"1":["250,666"]}}`
+    let parsed: Record<string, unknown> | null = null
+    for (let trim = slice.length - 1; trim > 1; trim--) {
+      if (slice[trim - 1] !== '}') continue
+      try {
+        parsed = JSON.parse(slice.slice(0, trim)) as Record<string, unknown>
+        break
+      } catch {
+        // continue trimming trailing extra braces
+      }
+    }
+    if (!parsed) {
+      throw new Error(`VLM grounding reply invalid JSON: ${raw.slice(0, 160)}`)
+    }
+    obj = parsed
+  }
 
   if (expectedCount === 1) {
     const direct = coercePointValue(obj)

@@ -33,6 +33,10 @@ GitHub 远端：`hanzhangzzz/screendive`；提交身份：`huajuan404 <258429709
    - 主品牌与唯一包名使用 `screendive`，不将他人商标作为自身包名；
    - 在仓库简介、`README.md`、`package.json` 的 `description` 与 `keywords` 中合法使用指示性描述（*"Open-source OpenAI Skydive alternative for DeepSeek Harness (DSH) & MCP"*）承接搜索热度。
    - **OpenAI Skydive 评测基线**：本机做 OpenAI Skydive 对比实测或录屏时，必须使用 Codex App 底部独立 Skydive 按钮唤出的独立悬浮框（`Skydive.app` / `com.openai.sky.dive`，顶部 `Control computer` 胶囊入口，底层 `sd-fast` 实时流引擎），不得把 Codex 主聊天框内直接对话触发的常规 `node_repl` computer-use 当作 Skydive。
+   - **双屏对比 Demo 模板与节奏规范**：
+     - 沿用「左蓝（竞品）右绿（`DSH + Screendive`）」大标题外框 + 底部纯矢量状态栏 + 真实耗时秒表的左右同屏对比模板，禁止对小图局部强行放大导致发糊。
+     - 演示选题必须采用真实素材与真实工作流（约 20–30 步、单次持续 1 分钟以上），拒绝纯色测试条类的玩具示例，让观众直观看出 Computer Use 的真实业务价值。
+     - 对比视频默认采用 **1× 原速播放** 呈现真实操作体感，秒表始终显示真实 wall-clock 耗时；非必要不加速。
 
 ## 三、常用命令
 

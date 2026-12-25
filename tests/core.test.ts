@@ -52,6 +52,7 @@ describe('VLM Batch Grounding parser & endpoint routing', () => {
       { x: 1000, y: 0 },
       { x: 200, y: 300 },
     ])
+    expect(parseBatchPointsFromText('{"1":["250,666"]}}', 1)).toEqual([{ x: 250, y: 666 }])
   })
 
   it('auto-selects DashScope compatible URL when DASHSCOPE_API_KEY is used', () => {
