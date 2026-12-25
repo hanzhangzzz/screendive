@@ -1,0 +1,40 @@
+{
+  "name": "screendive",
+  "version": "0.1.0",
+  "description": "Open-source OpenAI Skydive alternative: high-precision macOS visual computer-use engine with ScreenCaptureKit, batch VLM grounding, smooth cursor trajectories, and Double-Esc safety stop",
+  "keywords": [
+    "skydive",
+    "open-skydive",
+    "skydive-alternative",
+    "computer-use",
+    "cua",
+    "gui-agent",
+    "macos",
+    "mcp",
+    "deepseek-harness"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    }
+  },
+  "files": [
+    "LICENSE",
+    "README.md",
+    "bin/screendive-macos",
+    "native/macos/driver.swift",
+    "lib"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "os": [
+    "darwin"
+  ],
+  "license": "MIT",
+  "author": "huajuan404"
+}

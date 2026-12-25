@@ -1,0 +1,821 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+
+let MAGIC_TAG: Int64 = 0x5344_4956  // "SDIV"
+
+final class SafetyController {
+  static let shared = SafetyController()
+  private let lock = NSLock()
+  private var _aborted = false
+  private var _quietUntil: CFAbsoluteTime = 0
+  private var lastEscTime: CFAbsoluteTime = 0
+  private var lastHumanPt: CGPoint?
+  var eventTap: CFMachPort?
+
+  var aborted: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return _aborted
+  }
+
+  func resetAbort() {
+    lock.lock()
+    _aborted = false
+    _quietUntil = 0
+    lock.unlock()
+  }
+
+  func triggerAbort() {
+    lock.lock()
+    _aborted = true
+    lock.unlock()
+    releaseMouseIfNeeded()
+    HUD.shared.show(
+      "🛑 Screendive 已紧急停止 (Double-Esc)",
+      bg: NSColor(calibratedRed: 0.75, green: 0.12, blue: 0.15, alpha: 0.92),
+      saveActive: false
+    )
+  }
+
+  private func releaseMouseIfNeeded() {
+    let src = CGEventSource(stateID: .hidSystemState)
+    let pt = CGEvent(source: nil)?.location ?? .zero
+    if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+      up.setIntegerValueField(.eventSourceUserData, value: MAGIC_TAG)
+      up.post(tap: .cghidEventTap)
+    }
+  }
+
+  func noteHumanMouse(_ pt: CGPoint) {
+    lock.lock()
+    if _aborted {
+      lock.unlock()
+      return
+    }
+    if let prev = lastHumanPt {
+      let dist = hypot(pt.x - prev.x, pt.y - prev.y)
+      if dist > 18 {
+        _quietUntil = CFAbsoluteTimeGetCurrent() + 2.2
+        lastHumanPt = pt
+        lock.unlock()
+        HUD.shared.show(
+          "⏸ 检测到移动鼠标，自动暂停让权...",
+          bg: NSColor(calibratedRed: 0.72, green: 0.48, blue: 0.06, alpha: 0.92),
+          saveActive: false
+        )
+        return
+      }
+    } else {
+      lastHumanPt = pt
+    }
+    lock.unlock()
+  }
+
+  func resetHumanAnchor(_ pt: CGPoint) {
+    lock.lock()
+    lastHumanPt = pt
+    lock.unlock()
+  }
+
+  func handleEscPress() {
+    let now = CFAbsoluteTimeGetCurrent()
+    lock.lock()
+    let dt = now - lastEscTime
+    lastEscTime = now
+    lock.unlock()
+    if dt < 0.48 {
+      triggerAbort()
+    }
+  }
+
+  func waitReady() -> Bool {
+    var waitedQuiet = false
+    while true {
+      lock.lock()
+      let ab = _aborted
+      let rem = _quietUntil - CFAbsoluteTimeGetCurrent()
+      lock.unlock()
+      if ab { return false }
+      if rem <= 0 {
+        if waitedQuiet { HUD.shared.restoreActiveStyle() }
+        return true
+      }
+      waitedQuiet = true
+      Thread.sleep(forTimeInterval: min(0.06, rem))
+    }
+  }
+
+  func startEventTap() {
+    let mask: CGEventMask =
+      (1 << CGEventType.keyDown.rawValue)
+      | (1 << CGEventType.mouseMoved.rawValue)
+      | (1 << CGEventType.leftMouseDragged.rawValue)
+
+    let cb: CGEventTapCallBack = { _, type, event, _ in
+      if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if let tap = SafetyController.shared.eventTap {
+          CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        return Unmanaged.passUnretained(event)
+      }
+      if event.getIntegerValueField(.eventSourceUserData) == MAGIC_TAG {
+        return Unmanaged.passUnretained(event)
+      }
+      if type == .keyDown {
+        if event.getIntegerValueField(.keyboardEventKeycode) == 53 {
+          SafetyController.shared.handleEscPress()
+        }
+      } else if type == .mouseMoved || type == .leftMouseDragged {
+        SafetyController.shared.noteHumanMouse(event.location)
+      }
+      return Unmanaged.passUnretained(event)
+    }
+
+    if let tap = CGEvent.tapCreate(
+      tap: .cgSessionEventTap,
+      place: .headInsertEventTap,
+      options: .listenOnly,
+      eventsOfInterest: mask,
+      callback: cb,
+      userInfo: nil
+    ) {
+      self.eventTap = tap
+      let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+      CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+      CGEvent.tapEnable(tap: tap, enable: true)
+    }
+  }
+}
+
+final class HUD {
+  static let shared = HUD()
+  private var panel: NSPanel?
+  private var label: NSTextField?
+  private var lastActiveText: String = "🟢 Screendive Ready · 动鼠让权 · 双击 Esc 急停"
+  private let defaultBg = NSColor(calibratedRed: 0.08, green: 0.11, blue: 0.16, alpha: 0.88)
+
+  private func ensurePanel() {
+    if panel != nil { return }
+    let width: CGFloat = 560
+    let height: CGFloat = 36
+    let screen = NSScreen.screens.first ?? NSScreen.main!
+    let x = screen.frame.midX - width / 2
+    let y = screen.visibleFrame.maxY - height - 10
+
+    let p = NSPanel(
+      contentRect: NSRect(x: x, y: y, width: width, height: height),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    p.level = .statusBar
+    p.isOpaque = false
+    p.backgroundColor = .clear
+    p.hasShadow = true
+    p.ignoresMouseEvents = true
+    p.hidesOnDeactivate = false
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+
+    let box = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    box.wantsLayer = true
+    box.layer?.cornerRadius = 18
+    box.layer?.backgroundColor = defaultBg.cgColor
+    box.layer?.borderWidth = 1
+    box.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
+
+    let tf = NSTextField(labelWithString: lastActiveText)
+    tf.frame = NSRect(x: 16, y: 7, width: width - 32, height: 22)
+    tf.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium)
+    tf.textColor = .white
+    tf.alignment = .center
+    tf.lineBreakMode = .byTruncatingTail
+
+    box.addSubview(tf)
+    p.contentView = box
+    self.panel = p
+    self.label = tf
+  }
+
+  func show(_ text: String, bg: NSColor? = nil, saveActive: Bool = true) {
+    if saveActive { lastActiveText = text }
+    DispatchQueue.main.async {
+      self.ensurePanel()
+      self.label?.stringValue = text
+      if let c = bg ?? (saveActive ? self.defaultBg : nil) {
+        self.panel?.contentView?.layer?.backgroundColor = c.cgColor
+      }
+      self.panel?.orderFrontRegardless()
+    }
+  }
+
+  func hide() {
+    DispatchQueue.main.async {
+      self.panel?.orderOut(nil)
+    }
+  }
+
+  func moveToDisplayHostingQuartz(x qx: CGFloat, width qw: CGFloat, y qy: CGFloat) {
+    DispatchQueue.main.async {
+      self.ensurePanel()
+      guard let p = self.panel else { return }
+      let primaryH = NSScreen.screens.first?.frame.height ?? 1080
+      let appkitPt = NSPoint(x: qx + qw / 2, y: primaryH - max(qy, 40))
+      if let targetScreen = NSScreen.screens.first(where: { $0.frame.contains(appkitPt) }) ?? NSScreen.main {
+        let nx = targetScreen.frame.midX - p.frame.width / 2
+        let ny = targetScreen.visibleFrame.maxY - p.frame.height - 8
+        p.setFrameOrigin(NSPoint(x: nx, y: ny))
+      }
+    }
+  }
+
+  func restoreActiveStyle() {
+    show(lastActiveText, bg: defaultBg, saveActive: false)
+  }
+}
+
+// MARK: - 64x64 Grayscale Frame-Diff Tracker (< 0.5ms per capture)
+
+final class FrameDiffTracker {
+  static let shared = FrameDiffTracker()
+  private var previousByBundle: [String: [UInt8]] = [:]
+  private let lock = NSLock()
+
+  func computeAndStore(bundleId: String, image: CGImage) -> Double {
+    let side = 64
+    var pixels = [UInt8](repeating: 0, count: side * side)
+    let colorSpace = CGColorSpaceCreateDeviceGray()
+    if let ctx = CGContext(
+      data: &pixels,
+      width: side,
+      height: side,
+      bitsPerComponent: 8,
+      bytesPerRow: side,
+      space: colorSpace,
+      bitmapInfo: CGImageAlphaInfo.none.rawValue
+    ) {
+      ctx.interpolationQuality = .low
+      ctx.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+    }
+
+    lock.lock()
+    defer { lock.unlock() }
+    guard let prev = previousByBundle[bundleId], prev.count == pixels.count else {
+      previousByBundle[bundleId] = pixels
+      return -1.0
+    }
+    var totalDiff = 0
+    for i in 0..<pixels.count {
+      totalDiff += abs(Int(pixels[i]) - Int(prev[i]))
+    }
+    previousByBundle[bundleId] = pixels
+    return Double(totalDiff) / Double(pixels.count)
+  }
+}
+
+// MARK: - Input Primitives
+
+func parseModifierFlags(_ mods: [String]) -> CGEventFlags {
+  var flags: CGEventFlags = []
+  for m in mods {
+    switch m.lowercased() {
+    case "cmd", "command", "meta": flags.insert(.maskCommand)
+    case "shift": flags.insert(.maskShift)
+    case "alt", "opt", "option": flags.insert(.maskAlternate)
+    case "ctrl", "control": flags.insert(.maskControl)
+    default: break
+    }
+  }
+  return flags
+}
+
+func postTagged(_ ev: CGEvent, pid: pid_t? = nil) {
+  ev.setIntegerValueField(.eventSourceUserData, value: MAGIC_TAG)
+  if let targetPid = pid {
+    ev.postToPid(targetPid)
+  } else {
+    ev.post(tap: .cghidEventTap)
+  }
+}
+
+func currentMouseQuartz() -> CGPoint {
+  CGEvent(source: nil)?.location ?? .zero
+}
+
+func smoothMove(to dst: CGPoint, durationMs: Int = 180) -> Bool {
+  guard SafetyController.shared.waitReady() else { return false }
+  let start = currentMouseQuartz()
+  let dist = hypot(dst.x - start.x, dst.y - start.y)
+  if dist < 2 {
+    SafetyController.shared.resetHumanAnchor(dst)
+    return true
+  }
+  let steps = max(6, min(40, durationMs / 8))
+  let stepSleep = Double(durationMs) / 1000.0 / Double(steps)
+  let src = CGEventSource(stateID: .hidSystemState)
+
+  for i in 1...steps {
+    if !SafetyController.shared.waitReady() { return false }
+    let t = Double(i) / Double(steps)
+    let ease = 0.5 - 0.5 * cos(Double.pi * t)
+    let pt = CGPoint(x: start.x + (dst.x - start.x) * ease, y: start.y + (dst.y - start.y) * ease)
+    if let ev = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+      postTagged(ev)
+      SafetyController.shared.resetHumanAnchor(pt)
+    }
+    Thread.sleep(forTimeInterval: stepSleep)
+  }
+  return true
+}
+
+func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [String] = []) -> Bool {
+  guard smoothMove(to: pt, durationMs: 170) else { return false }
+  let src = CGEventSource(stateID: .hidSystemState)
+  let btn: CGMouseButton = right ? .right : .left
+  let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
+  let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
+  let flags = parseModifierFlags(mods)
+
+  for c in 1...max(1, count) {
+    if !SafetyController.shared.waitReady() { return false }
+    if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn),
+       let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
+      down.flags = flags
+      up.flags = flags
+      down.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+      up.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+      postTagged(down)
+      Thread.sleep(forTimeInterval: 0.045)
+      postTagged(up)
+    }
+    if c < count { Thread.sleep(forTimeInterval: 0.06) }
+  }
+  SafetyController.shared.resetHumanAnchor(pt)
+  return true
+}
+
+func performDrag(points: [CGPoint], durationMs: Int = 520) -> Bool {
+  guard points.count >= 2 else { return false }
+  let startPt = points[0]
+  guard smoothMove(to: startPt, durationMs: 180) else { return false }
+  let src = CGEventSource(stateID: .hidSystemState)
+  guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left) else {
+    return false
+  }
+  postTagged(down)
+  Thread.sleep(forTimeInterval: 0.09)
+
+  let segments = points.count - 1
+  let segDuration = max(80, durationMs / segments)
+  for seg in 0..<segments {
+    let p1 = points[seg]
+    let p2 = points[seg + 1]
+    let steps = max(12, segDuration / 14)
+    let stepSleep = Double(segDuration) / 1000.0 / Double(steps)
+    for i in 1...steps {
+      if SafetyController.shared.aborted {
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: currentMouseQuartz(), mouseButton: .left) {
+          postTagged(up)
+        }
+        return false
+      }
+      let t = Double(i) / Double(steps)
+      let ease = segments == 1 ? (0.5 - 0.5 * cos(Double.pi * t)) : t
+      let pt = CGPoint(x: p1.x + (p2.x - p1.x) * ease, y: p1.y + (p2.y - p1.y) * ease)
+      if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+        postTagged(drag)
+        SafetyController.shared.resetHumanAnchor(pt)
+      }
+      Thread.sleep(forTimeInterval: stepSleep)
+    }
+  }
+
+  let endPt = points.last!
+  Thread.sleep(forTimeInterval: 0.09)
+  if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left) {
+    postTagged(up)
+  }
+  SafetyController.shared.resetHumanAnchor(endPt)
+  return true
+}
+
+func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
+  if let targetPt = pt {
+    guard smoothMove(to: targetPt, durationMs: 140) else { return false }
+  } else {
+    guard SafetyController.shared.waitReady() else { return false }
+  }
+  let src = CGEventSource(stateID: .hidSystemState)
+  if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+    postTagged(ev)
+    return true
+  }
+  return false
+}
+
+let KEY_CODES: [String: CGKeyCode] = [
+  "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+  "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+  "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+  "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
+  "enter": 36, "l": 37, "j": 38, "k": 40, ";": 41, ",": 43, "/": 44, "n": 45, "m": 46,
+  ".": 47, "tab": 48, "space": 49, "backspace": 51, "delete": 51, "escape": 53,
+  "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126,
+]
+
+func performKey(_ keyName: String, mods: [String], pid: pid_t? = nil) -> Bool {
+  guard SafetyController.shared.waitReady() else { return false }
+  guard let kc = KEY_CODES[keyName.lowercased()] else { return false }
+  let flags = parseModifierFlags(mods)
+  let src = CGEventSource(stateID: .hidSystemState)
+  if let down = CGEvent(keyboardEventSource: src, virtualKey: kc, keyDown: true),
+     let up = CGEvent(keyboardEventSource: src, virtualKey: kc, keyDown: false) {
+    down.flags = flags
+    up.flags = flags
+    postTagged(down, pid: pid)
+    Thread.sleep(forTimeInterval: 0.03)
+    postTagged(up, pid: pid)
+    return true
+  }
+  return false
+}
+
+/// Chunked UTF-16 typing (<= 12 code units per event) to prevent macOS kernel truncation above 20 chars.
+func performTypeText(_ text: String) -> Bool {
+  guard SafetyController.shared.waitReady() else { return false }
+  let src = CGEventSource(stateID: .hidSystemState)
+  let utf16 = Array(text.utf16)
+  let chunkSize = 12
+  var idx = 0
+  while idx < utf16.count {
+    if !SafetyController.shared.waitReady() { return false }
+    let end = min(idx + chunkSize, utf16.count)
+    var slice = Array(utf16[idx..<end])
+    guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+      return false
+    }
+    down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+    up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+    postTagged(down)
+    Thread.sleep(forTimeInterval: 0.012)
+    postTagged(up)
+    Thread.sleep(forTimeInterval: 0.012)
+    idx = end
+  }
+  return true
+}
+
+// MARK: - App Discovery & Window Capture
+
+/// Always prefer `.regular` activationPolicy to avoid binding to background TrayHelper processes sharing the same bundleId.
+func findTargetApp(_ bundleId: String) -> NSRunningApplication? {
+  let matches = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundleId }
+  return matches.first(where: { $0.activationPolicy == .regular }) ?? matches.first
+}
+
+func listRegularApps() -> [[String: Any]] {
+  NSWorkspace.shared.runningApplications
+    .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
+    .map {
+      [
+        "bundleId": $0.bundleIdentifier ?? "",
+        "name": $0.localizedName ?? "",
+        "pid": $0.processIdentifier,
+        "isActive": $0.isActive,
+      ]
+    }
+}
+
+func collectAXSummary(_ pid: pid_t) -> (hints: [String], menuShortcuts: [String], windowFrames: [[Double]]) {
+  let axApp = AXUIElementCreateApplication(pid)
+  var hints: [String] = []
+  var frames: [[Double]] = []
+  var shortcuts: [String] = []
+
+  var wv: CFTypeRef?
+  if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &wv) == .success,
+     let wins = wv as? [AXUIElement] {
+    func walk(_ el: AXUIElement, _ d: Int) {
+      if d > 10 || hints.count >= 45 { return }
+      for k in [kAXTitleAttribute as String, kAXDescriptionAttribute as String, kAXValueAttribute as String] {
+        var sv: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, k as CFString, &sv) == .success,
+           let s = (sv as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !s.isEmpty, s.count <= 80 {
+          if !hints.contains(s) { hints.append(s) }
+        }
+      }
+      var cv: CFTypeRef?
+      if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cv) == .success,
+         let ch = cv as? [AXUIElement] {
+        for c in ch { walk(c, d + 1) }
+      }
+    }
+    for w in wins {
+      var fv: CFTypeRef?
+      if AXUIElementCopyAttributeValue(w, "AXFrame" as CFString, &fv) == .success {
+        var r = CGRect.zero
+        if AXValueGetValue(fv as! AXValue, .cgRect, &r), r.width > 80, r.height > 60 {
+          frames.append([Double(r.origin.x), Double(r.origin.y), Double(r.size.width), Double(r.size.height)])
+        }
+      }
+      walk(w, 0)
+    }
+  }
+
+  var mbVal: CFTypeRef?
+  if AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &mbVal) == .success, let mb = mbVal {
+    func walkMenu(_ el: AXUIElement, _ prefix: String, _ d: Int) {
+      if d > 4 || shortcuts.count >= 40 { return }
+      var tv: CFTypeRef?
+      let title = (AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &tv) == .success ? (tv as? String) : nil) ?? ""
+      if title == "Apple" { return }
+      var cmdVal: CFTypeRef?
+      let cmd = (AXUIElementCopyAttributeValue(el, "AXMenuItemCmdChar" as CFString, &cmdVal) == .success ? (cmdVal as? String) : nil) ?? ""
+      let path = prefix.isEmpty ? title : (title.isEmpty ? prefix : "\(prefix) > \(title)")
+      if !cmd.isEmpty, !title.isEmpty {
+        var enVal: CFTypeRef?
+        let enabled = (AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enVal) == .success ? (enVal as? Bool) : nil) ?? true
+        if enabled {
+          shortcuts.append("\(path) [Cmd+\(cmd)]")
+        }
+      }
+      var cv: CFTypeRef?
+      if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cv) == .success,
+         let ch = cv as? [AXUIElement] {
+        for c in ch { walkMenu(c, path, d + 1) }
+      }
+    }
+    walkMenu(mb as! AXUIElement, "", 0)
+  }
+
+  return (hints, shortcuts, frames)
+}
+
+func captureAppRegion(bundleId: String, maxDimension: Double, outPath: String?) async -> [String: Any] {
+  guard let app = findTargetApp(bundleId) else {
+    return ["ok": false, "error": "app_not_running", "bundleId": bundleId]
+  }
+  let pid = app.processIdentifier
+  let summary = collectAXSummary(pid)
+
+  do {
+    let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+    let appWins = content.windows.filter {
+      $0.owningApplication?.processID == pid && $0.frame.width > 160 && $0.frame.height > 100 && $0.windowLayer == 0
+    }
+    guard let mainWin = appWins.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+      return ["ok": false, "error": "no_visible_window", "bundleId": bundleId]
+    }
+    var unionRect = mainWin.frame
+    for w in appWins { unionRect = unionRect.union(w.frame) }
+
+    let center = CGPoint(x: unionRect.midX, y: unionRect.midY)
+    let disp = content.displays.first(where: { $0.frame.contains(center) }) ?? content.displays.first!
+    let clipped = unionRect.intersection(disp.frame)
+    HUD.shared.moveToDisplayHostingQuartz(x: clipped.origin.x, width: clipped.width, y: clipped.origin.y)
+
+    let localRect = CGRect(
+      x: clipped.origin.x - disp.frame.origin.x,
+      y: clipped.origin.y - disp.frame.origin.y,
+      width: clipped.width,
+      height: clipped.height
+    )
+
+    let myPid = ProcessInfo.processInfo.processIdentifier
+    let myWins = content.windows.filter { $0.owningApplication?.processID == myPid }
+    let filter = SCContentFilter(display: disp, excludingWindows: myWins)
+
+    let capScale = min(1.0, CGFloat(maxDimension) / max(localRect.width, localRect.height))
+    let cfg = SCStreamConfiguration()
+    cfg.sourceRect = localRect
+    cfg.width = max(1, Int((localRect.width * capScale).rounded()))
+    cfg.height = max(1, Int((localRect.height * capScale).rounded()))
+    cfg.scalesToFit = true
+    cfg.showsCursor = false
+
+    let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    let frameDiff = FrameDiffTracker.shared.computeAndStore(bundleId: bundleId, image: cgImg)
+
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+      return ["ok": false, "error": "jpeg_encode_failed"]
+    }
+    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.82]
+    CGImageDestinationAddImage(dest, cgImg, opts as CFDictionary)
+    CGImageDestinationFinalize(dest)
+
+    if let path = outPath, !path.isEmpty {
+      try (data as Data).write(to: URL(fileURLWithPath: path))
+    }
+
+    return [
+      "ok": true,
+      "bundleId": bundleId,
+      "pid": pid,
+      "region": [Double(clipped.origin.x), Double(clipped.origin.y), Double(clipped.width), Double(clipped.height)],
+      "imageSize": [cgImg.width, cgImg.height],
+      "bytes": data.length,
+      "frameDiff": (frameDiff * 100).rounded() / 100,
+      "axHints": summary.hints,
+      "menuShortcuts": summary.menuShortcuts,
+      "jpegBase64": (data as Data).base64EncodedString(),
+    ]
+  } catch {
+    return ["ok": false, "error": "\(error)"]
+  }
+}
+
+func emitJSON(_ dict: [String: Any]) {
+  let d = try! JSONSerialization.data(withJSONObject: dict)
+  FileHandle.standardOutput.write(d)
+  FileHandle.standardOutput.write("\n".data(using: .utf8)!)
+}
+
+func abortedResponse() -> [String: Any] {
+  ["ok": false, "aborted": true, "error": "emergency_stop_double_esc"]
+}
+
+// MARK: - Main NDJSON Loop
+
+let nsApp = NSApplication.shared
+nsApp.setActivationPolicy(.accessory)
+SafetyController.shared.startEventTap()
+
+DispatchQueue.global(qos: .userInitiated).async {
+  while let line = readLine() {
+    let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { continue }
+    guard let raw = trimmed.data(using: .utf8),
+          let req = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+          let cmd = req["cmd"] as? String else {
+      emitJSON(["ok": false, "error": "invalid_json"])
+      continue
+    }
+
+    if let hudText = req["hud"] as? String, !hudText.isEmpty {
+      HUD.shared.show(hudText, saveActive: true)
+    }
+
+    switch cmd {
+    case "ping":
+      emitJSON([
+        "ok": true,
+        "aborted": SafetyController.shared.aborted,
+        "accessibilityTrusted": AXIsProcessTrusted(),
+        "screenRecordingGranted": CGPreflightScreenCaptureAccess(),
+      ])
+
+    case "reset_abort":
+      SafetyController.shared.resetAbort()
+      if let t = req["hud"] as? String {
+        HUD.shared.show(t, saveActive: true)
+      }
+      emitJSON(["ok": true, "aborted": false])
+
+    case "apps":
+      emitJSON([
+        "ok": true,
+        "accessibilityTrusted": AXIsProcessTrusted(),
+        "screenRecordingGranted": CGPreflightScreenCaptureAccess(),
+        "apps": listRegularApps(),
+      ])
+
+    case "status":
+      if let text = req["text"] as? String {
+        HUD.shared.show(text, saveActive: true)
+      }
+      emitJSON(["ok": true])
+
+    case "hide_hud":
+      HUD.shared.hide()
+      emitJSON(["ok": true])
+
+    case "activate":
+      if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+      let bid = (req["bundleId"] as? String) ?? ""
+      let launchIfNeeded = (req["launch"] as? Bool) ?? true
+      var target = findTargetApp(bid)
+      if target == nil, launchIfNeeded, let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        let sem = DispatchSemaphore(value: 0)
+        NSWorkspace.shared.openApplication(at: appUrl, configuration: cfg) { _, _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + 8.0)
+        for _ in 0..<15 {
+          target = findTargetApp(bid)
+          if target != nil { break }
+          Thread.sleep(forTimeInterval: 0.3)
+        }
+      }
+      guard let app = target else {
+        emitJSON(["ok": false, "error": "app_not_found_or_not_running", "bundleId": bid])
+        continue
+      }
+      if !app.isActive {
+        app.activate()
+        Thread.sleep(forTimeInterval: 0.3)
+      }
+      let summary = collectAXSummary(app.processIdentifier)
+      emitJSON([
+        "ok": true,
+        "bundleId": bid,
+        "pid": app.processIdentifier,
+        "name": app.localizedName ?? "",
+        "axHints": summary.hints,
+        "menuShortcuts": summary.menuShortcuts,
+        "windowFrames": summary.windowFrames,
+      ])
+
+    case "capture":
+      let bid = (req["bundleId"] as? String) ?? ""
+      let maxDim = (req["maxDimension"] as? NSNumber)?.doubleValue ?? 1344.0
+      let outPath = req["path"] as? String
+      let sem = DispatchSemaphore(value: 0)
+      var out: [String: Any] = [:]
+      Task {
+        out = await captureAppRegion(bundleId: bid, maxDimension: maxDim, outPath: outPath)
+        sem.signal()
+      }
+      sem.wait()
+      emitJSON(out)
+
+    case "move":
+      if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+      let x = (req["x"] as? NSNumber)?.doubleValue ?? 0
+      let y = (req["y"] as? NSNumber)?.doubleValue ?? 0
+      let ms = (req["durationMs"] as? NSNumber)?.intValue ?? 180
+      let ok = smoothMove(to: CGPoint(x: x, y: y), durationMs: ms)
+      emitJSON(ok ? ["ok": true] : abortedResponse())
+
+    case "click":
+      if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+      let x = (req["x"] as? NSNumber)?.doubleValue ?? 0
+      let y = (req["y"] as? NSNumber)?.doubleValue ?? 0
+      let right = ((req["button"] as? String) == "right")
+      let count = (req["count"] as? NSNumber)?.intValue ?? 1
+      let mods = (req["mods"] as? [String]) ?? []
+      let ok = performClick(at: CGPoint(x: x, y: y), right: right, count: count, mods: mods)
+      emitJSON(ok ? ["ok": true] : abortedResponse())
+
+    case "drag":
+      if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+      var pts: [CGPoint] = []
+      if let rawPts = req["points"] as? [[NSNumber]], rawPts.count >= 2 {
+        pts = rawPts.compactMap { $0.count >= 2 ? CGPoint(x: $0[0].doubleValue, y: $0[1].doubleValue) : nil }
+      } else {
+        let x1 = (req["x1"] as? NSNumber)?.doubleValue ?? 0
+        let y1 = (req["y1"] as? NSNumber)?.doubleValue ?? 0
+        let x2 = (req["x2"] as? NSNumber)?.doubleValue ?? 0
+        let y2 = (req["y2"] as? NSNumber)?.doubleValue ?? 0
+        pts = [CGPoint(x: x1, y: y1), CGPoint(x: x2, y: y2)]
+      }
+      let ms = (req["durationMs"] as? NSNumber)?.intValue ?? 520
+      let ok = performDrag(points: pts, durationMs: ms)
+      emitJSON(ok ? ["ok": true] : abortedResponse())
+
+    case "scroll":
+      if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+      let dx = Int32((req["dx"] as? NSNumber)?.intValue ?? 0)
+      let dy = Int32((req["dy"] as? NSNumber)?.intValue ?? 0)
+      var pt: CGPoint? = nil
+      if let x = (req["x"] as? NSNumber)?.doubleValue, let y = (req["y"] as? NSNumber)?.doubleValue {
+        pt = CGPoint(x: x, y: y)
+      }
+      let ok = performScroll(at: pt, dx: dx, dy: dy)
+      emitJSON(ok ? ["ok": true] : abortedResponse())
+
+    case "key":
+      if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+      let k = (req["key"] as? String) ?? ""
+      let mods = (req["mods"] as? [String]) ?? []
+      var targetPid: pid_t? = nil
+      if let bid = req["bundleId"] as? String, !bid.isEmpty, (req["background"] as? Bool) == true {
+        targetPid = findTargetApp(bid)?.processIdentifier
+      }
+      let ok = performKey(k, mods: mods, pid: targetPid)
+      emitJSON(ok ? ["ok": true] : abortedResponse())
+
+    case "type":
+      if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+      let t = (req["text"] as? String) ?? ""
+      let ok = performTypeText(t)
+      emitJSON(ok ? ["ok": true] : abortedResponse())
+
+    case "quit":
+      HUD.shared.hide()
+      emitJSON(["ok": true])
+      DispatchQueue.main.async { exit(0) }
+
+    default:
+      emitJSON(["ok": false, "error": "unknown_cmd:\(cmd)"])
+    }
+  }
+  DispatchQueue.main.async { exit(0) }
+}
+
+nsApp.run()

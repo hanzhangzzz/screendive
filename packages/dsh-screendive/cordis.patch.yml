@@ -1,0 +1,7 @@
+# DeepSeek Harness bundle patch for dsh-screendive
+
+- insert:
+    - id: screendive
+      name: dsh-screendive
+      config:
+        maxDimension: 1344
