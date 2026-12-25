@@ -4,6 +4,18 @@
 
 Operate **any** installed desktop application on macOS—including closed, custom-rendered apps without APIs or CLIs such as **CapCut / Jianying Pro (剪映专业版)**, **Excel**, **Blender**, and native desktop messengers—with smooth visible cursor trajectories, high-precision visual grounding (~5px median error), instant mouse-move yield, and a hardware-level `Double-Esc` emergency stop.
 
+![Screendive vs OpenAI Skydive Live Benchmark on Jianying Pro](./assets/screendive-vs-skydive.gif)
+
+### Head-to-Head Benchmark (Apple M4 · Jianying Pro 11.8 Closed QtQuick/Metal UI)
+
+Same machine, identical draft state, identical prompt (*drag two clips from media bin onto timeline → split middle with `Cmd+B` → export `1280×720` H.264 `.mov` with `Cmd+E`*):
+
+| System | Time to Export Complete | Architecture | QtQuick Timeline Drag | License |
+| :--- | :---: | :--- | :--- | :---: |
+| OpenAI Skydive (`Skydive.app` · `sd-fast`) | **38.0s** | Proprietary WebRTC video stream (`$200/mo` Pro) | 1st-try hit | Closed |
+| **DeepSeek Harness + `screendive`** | **42.5s** *(+16s optional `ffprobe` verify)* | **Single 76 KB npm package (DSH + MCP)** | **1st-try hit** *(calibrated dwell + cubic waypoints)* | **MIT (Open Source)** |
+| Codex In-Thread Computer Use (`GPT-6.3 Astra`) | 233.5s *(3m 53s)* | General MCP `node_repl` loop | Missed drop (`"拖放未生效"`), fell back to new timeline | Closed |
+
 ## One-Command Install
 
 **One single package (`screendive`) works everywhere—no Xcode compilation or multi-package setup required:**

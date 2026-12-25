@@ -53,6 +53,30 @@ export function resolveVlmEndpoint(config: VlmConfig = {}): ResolvedVlmEndpoint 
   }
 }
 
+function coercePointValue(val: unknown): NormalizedPoint | null {
+  if (typeof val === 'string') {
+    const nums = val.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? []
+    if (nums.length >= 4) return clampNormPoint((nums[0] + nums[2]) / 2, (nums[1] + nums[3]) / 2)
+    if (nums.length >= 2) return clampNormPoint(nums[0], nums[1])
+    return null
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 1 && typeof val[0] === 'string') return coercePointValue(val[0])
+    if (val.length >= 4 && val.slice(0, 4).every((n) => Number.isFinite(Number(n)))) {
+      return clampNormPoint((Number(val[0]) + Number(val[2])) / 2, (Number(val[1]) + Number(val[3])) / 2)
+    }
+    if (val.length >= 2) return clampNormPoint(Number(val[0]), Number(val[1]))
+    return null
+  }
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>
+    if ('x' in rec && 'y' in rec) return clampNormPoint(Number(rec.x), Number(rec.y))
+    if ('point' in rec) return coercePointValue(rec.point)
+    if ('bbox_2d' in rec) return coercePointValue(rec.bbox_2d)
+  }
+  return null
+}
+
 export function parseBatchPointsFromText(raw: string, expectedCount: number): NormalizedPoint[] {
   const cleaned = raw
     .trim()
@@ -66,21 +90,18 @@ export function parseBatchPointsFromText(raw: string, expectedCount: number): No
   }
   const obj = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>
 
-  if (expectedCount === 1 && typeof obj.x !== 'undefined' && typeof obj.y !== 'undefined') {
-    return [clampNormPoint(Number(obj.x), Number(obj.y))]
+  if (expectedCount === 1) {
+    const direct = coercePointValue(obj)
+    if (direct) return [direct]
   }
 
   const out: NormalizedPoint[] = []
   for (let i = 1; i <= expectedCount; i++) {
-    const val = obj[String(i)]
-    if (Array.isArray(val) && val.length >= 2) {
-      out.push(clampNormPoint(Number(val[0]), Number(val[1])))
-    } else if (val && typeof val === 'object' && 'x' in val && 'y' in val) {
-      const rec = val as { x: unknown; y: unknown }
-      out.push(clampNormPoint(Number(rec.x), Number(rec.y)))
-    } else {
+    const pt = coercePointValue(obj[String(i)])
+    if (!pt) {
       throw new Error(`VLM grounding reply missing coordinate for target #${i}: ${raw.slice(0, 160)}`)
     }
+    out.push(pt)
   }
   return out
 }

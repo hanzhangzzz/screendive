@@ -7,7 +7,7 @@ GitHub 远端：`hanzhangzzz/screendive`；提交身份：`huajuan404 <258429709
 ## 一、单包分发与一键安装原则（核心规则）
 
 - **单一发布包铁律**：全仓只发布**唯一一个 npm 包 `screendive`**，禁止拆分为多个子包增加使用者的安装与记忆负担。任何目标生态都必须做到**一条命令一键安装，无需用户本地编译原生驱动**：
-  - **DeepSeek Harness (DSH)**：`pnpm add screendive`（根 `package.json` 的 `dsh.bundle.patch` 指向 `./cordis.patch.yml`，默认入口 `lib/index.js` 即 DSH 插件）。
+  - **DeepSeek Harness (DSH)**：`dsh plugin --profile desktop add screendive` 或 `npx -y @deepseek-ai/dsh@latest plugin --profile web add screendive`（根 `package.json` 的 `dsh.bundle.patch` 指向 `./cordis.patch.yml`，默认入口 `lib/index.js` 即 DSH 插件）。
   - **MCP 客户端（Claude Code / Codex / Cursor / OpenCode）**：`npx -y screendive`（`bin.screendive` 指向 `./lib/cli.js`，不引入 `@deepseek-ai/*` 强依赖，独立进程即起即用；`npx screendive doctor` 一键自检权限与环境）。
   - **SDK 调用**：`import { ScreendiveEngine } from 'screendive/core'`。
 - **源码分层（单包内清晰隔离）**：
@@ -29,9 +29,10 @@ GitHub 远端：`hanzhangzzz/screendive`；提交身份：`huajuan404 <258429709
 3. **路径与密钥规范**：
    - 可分发代码与构建产物严禁硬编码开发者主目录，统一使用相对 `import.meta.url` 或环境变量解析。
    - 所有 API 密钥一律走环境变量（`SCREENDIVE_VLM_API_KEY` / `DASHSCOPE_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY`），绝不硬编码或写入日志。
-4. **品牌与 SEO 规范**：
+4. **品牌、SEO 与竞品对比基线规范**：
    - 主品牌与唯一包名使用 `screendive`，不将他人商标作为自身包名；
    - 在仓库简介、`README.md`、`package.json` 的 `description` 与 `keywords` 中合法使用指示性描述（*"Open-source OpenAI Skydive alternative for DeepSeek Harness (DSH) & MCP"*）承接搜索热度。
+   - **OpenAI Skydive 评测基线**：本机做 OpenAI Skydive 对比实测或录屏时，必须使用 Codex App 底部独立 Skydive 按钮唤出的独立悬浮框（`Skydive.app` / `com.openai.sky.dive`，顶部 `Control computer` 胶囊入口，底层 `sd-fast` 实时流引擎），不得把 Codex 主聊天框内直接对话触发的常规 `node_repl` computer-use 当作 Skydive。
 
 ## 三、常用命令
 

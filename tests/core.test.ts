@@ -44,12 +44,13 @@ describe('LoopBreaker (Frame-Diff guard)', () => {
 
 describe('VLM Batch Grounding parser & endpoint routing', () => {
   it('parses fenced multi-target JSON responses and clamps coordinates to 0..1000', () => {
-    const raw = '```json\n{"1": [370, 30], "2": [434, 558], "3": {"x": "1020", "y": "-5"}}\n```'
-    const pts = parseBatchPointsFromText(raw, 3)
+    const raw = '```json\n{"1": [370, 30], "2": ["410, 20"], "3": {"x": "1020", "y": "-5"}, "4": [100, 200, 300, 400]}\n```'
+    const pts = parseBatchPointsFromText(raw, 4)
     expect(pts).toEqual([
       { x: 370, y: 30 },
-      { x: 434, y: 558 },
+      { x: 410, y: 20 },
       { x: 1000, y: 0 },
+      { x: 200, y: 300 },
     ])
   })
 

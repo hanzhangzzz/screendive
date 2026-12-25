@@ -32,11 +32,11 @@ export const Config: z<Config> = z.object({
 })
 
 const SYSTEM_GUIDANCE = [
-  'Use `screendive_*` tools to visually observe and operate macOS desktop applications (including custom-rendered apps like Jianying/CapCut, Excel, Blender).',
-  '1) Call `screendive_apps` to discover running app bundleIds, then `screendive_observe` to capture the live window image, AX hints, and menu shortcuts.',
-  '2) Use `screendive_act` to execute 1 to 6 sequential actions in one batch (Action Chunking) when controls are visible on the same screen; end a batch right after any action that opens a modal/dialog.',
-  '3) Prefer keyboard shortcuts (`key` action from `menuShortcuts`) over clicking tiny menu items whenever available. For dense custom icons, pass a clear `target` description (resolved by Screendive high-res VLM grounding when configured) or normalized `x,y` (0..1000) coordinates.',
-  '4) If the user triggers Double-Esc Emergency Stop, stop immediately and wait for new instructions.',
+  'For ANY native macOS desktop GUI task (especially custom-rendered apps like Jianying/CapCut `com.lemon.lvpro`, Excel, Blender), ALWAYS use `screendive_*` tools directly — NEVER load `computer-use` skill or `cua_run_code`, which lack physical drag and ScreenCaptureKit access.',
+  '1) Call `screendive_apps` once (or go straight to `screendive_observe` if you already know the bundleId such as `com.lemon.lvpro`) to capture the live window image, AX hints, and menu shortcuts.',
+  '2) NEVER call `bash`, Python, or `read_image` to crop, measure, or OCR screenshots, and never inspect `node_modules`. Screenshots are delivered directly to your vision input, and passing `target` (for click/scroll) or `fromTarget` + `toTarget` (for drag) invokes Screendive’s built-in high-resolution VLM grounding (~5px accuracy) in a single round-trip.',
+  '3) Use `screendive_act` Action Chunking (1 to 6 sequential actions per call): batch independent steps on the same screen together (e.g. two drags + a wait, or click + `key` shortcut), and end a batch right after any action that opens a modal/dialog (such as `Cmd+E` export).',
+  '4) For keyboard shortcuts (`key` action), pass `key` (e.g. `"b"`, `"e"`, `"return"`) and `mods` (e.g. `["cmd"]`). If the user triggers Double-Esc Emergency Stop, stop immediately and wait for new instructions.',
 ].join(' ')
 
 interface SavedShotRef {
@@ -217,8 +217,45 @@ export function apply(ctx: Context, config: Config = {}): void {
       actions: {
         type: 'array',
         required: true,
-        description: '1 to 6 ordered actions. Each item has `type` ("click" | "drag" | "scroll" | "key" | "type" | "wait") and action fields.',
-        items: { type: 'object', additionalProperties: true },
+        description: '1 to 6 ordered actions executed sequentially in one batch.',
+        items: {
+          type: 'object',
+          additionalProperties: true,
+          properties: {
+            type: {
+              type: 'string',
+              required: true,
+              enum: ['click', 'drag', 'scroll', 'key', 'type', 'wait'],
+              description: 'Action kind.',
+            },
+            target: {
+              type: 'string',
+              description: 'For click/scroll: semantic visual description of the target control (resolved via high-res VLM grounding) instead of x,y.',
+            },
+            x: { type: 'number', description: 'For click/scroll: normalized horizontal coordinate 0..1000 across the captured window.' },
+            y: { type: 'number', description: 'For click/scroll: normalized vertical coordinate 0..1000 across the captured window.' },
+            button: { type: 'string', enum: ['left', 'right'], description: 'Mouse button for click (default "left").' },
+            count: { type: 'number', description: 'Click count: 1 for single click, 2 for double click.' },
+            fromTarget: { type: 'string', description: 'For drag: semantic visual description of drag start element.' },
+            toTarget: { type: 'string', description: 'For drag: semantic visual description of drag drop zone.' },
+            x1: { type: 'number', description: 'For drag: normalized start X (0..1000) when not using fromTarget.' },
+            y1: { type: 'number', description: 'For drag: normalized start Y (0..1000) when not using fromTarget.' },
+            x2: { type: 'number', description: 'For drag: normalized end X (0..1000) when not using toTarget.' },
+            y2: { type: 'number', description: 'For drag: normalized end Y (0..1000) when not using toTarget.' },
+            durationMs: { type: 'number', description: 'Optional drag duration in ms (default 580).' },
+            dx: { type: 'number', description: 'For scroll: horizontal scroll delta.' },
+            dy: { type: 'number', description: 'For scroll: vertical scroll delta (negative scrolls down).' },
+            key: { type: 'string', description: 'For key: key name such as "b", "e", "n", "i", "return", "escape", "backspace", "space".' },
+            mods: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'For key: modifier keys array using "cmd", "shift", "alt", "ctrl", e.g. ["cmd"].',
+            },
+            text: { type: 'string', description: 'For type: UTF-8 text string to type.' },
+            ms: { type: 'number', description: 'For wait: pause duration in milliseconds (100..5000).' },
+            note: { type: 'string', description: 'Short human-readable label shown in the top HUD pill.' },
+          },
+        },
       },
     },
     output: {
