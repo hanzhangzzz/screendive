@@ -11,7 +11,11 @@ Operate **any** installed desktop application on macOS—including closed, custo
 ### DeepSeek Harness (DSH)
 
 ```bash
-cd ~/.dsh/profiles/web && pnpm add screendive
+# DSH Desktop App:
+dsh plugin --profile desktop add screendive
+
+# DSH Web UI (dsh web / npx @deepseek-ai/dsh web):
+npx -y @deepseek-ai/dsh@latest plugin --profile web add screendive
 ```
 
 ### Claude Code
