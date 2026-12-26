@@ -356,6 +356,35 @@ func smoothMove(to dst: CGPoint, durationMs: Int = 180) -> Bool {
   return true
 }
 
+private var globalMouseEventSeq: Int64 = 100
+private var lastLeftUpTime: CFAbsoluteTime = 0
+private var lastLeftUpPt: CGPoint = .zero
+private let mouseSeqLock = NSLock()
+
+func nextMouseEventNumber() -> Int64 {
+  mouseSeqLock.lock()
+  defer { mouseSeqLock.unlock() }
+  globalMouseEventSeq += 1
+  return globalMouseEventSeq
+}
+
+func recordLeftUp(at pt: CGPoint) {
+  mouseSeqLock.lock()
+  lastLeftUpTime = CFAbsoluteTimeGetCurrent()
+  lastLeftUpPt = pt
+  mouseSeqLock.unlock()
+}
+
+func waitAvoidAccidentalDoubleClick(at pt: CGPoint) {
+  mouseSeqLock.lock()
+  let dt = CFAbsoluteTimeGetCurrent() - lastLeftUpTime
+  let dist = hypot(pt.x - lastLeftUpPt.x, pt.y - lastLeftUpPt.y)
+  mouseSeqLock.unlock()
+  if dist < 8.0 && dt >= 0 && dt < 0.38 {
+    Thread.sleep(forTimeInterval: 0.38 - dt)
+  }
+}
+
 func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [String] = []) -> Bool {
   guard smoothMove(to: pt, durationMs: 110) else { return false }
   let src = CGEventSource(stateID: .hidSystemState)
@@ -366,15 +395,19 @@ func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [St
 
   for c in 1...max(1, count) {
     if !SafetyController.shared.waitReady() { return false }
+    let evNum = nextMouseEventNumber()
     if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn),
        let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
       down.flags = flags
       up.flags = flags
       down.setIntegerValueField(.mouseEventClickState, value: Int64(c))
       up.setIntegerValueField(.mouseEventClickState, value: Int64(c))
+      down.setIntegerValueField(.mouseEventNumber, value: evNum)
+      up.setIntegerValueField(.mouseEventNumber, value: evNum)
       postTagged(down)
       Thread.sleep(forTimeInterval: 0.03)
       postTagged(up)
+      if !right { recordLeftUp(at: pt) }
     }
     if c < count { Thread.sleep(forTimeInterval: 0.05) }
   }
@@ -387,19 +420,26 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
   let clampedMs = max(240, min(650, durationMs))
   let startPt = points[0]
   guard smoothMove(to: startPt, durationMs: 110) else { return false }
+  // Avoid macOS coalescing a preceding click + immediate drag at the same spot into a double-click
+  // (which opens text-edit mode instead of dragging on canvas/design tools).
+  waitAvoidAccidentalDoubleClick(at: startPt)
   // Brief hover dwell at start so QtQuick/Canvas overlays activate their hover/selection hitbox
   Thread.sleep(forTimeInterval: 0.045)
   let src = CGEventSource(stateID: .hidSystemState)
+  let evNum = nextMouseEventNumber()
   guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left) else {
     return false
   }
   down.setIntegerValueField(.mouseEventClickState, value: 1)
+  down.setIntegerValueField(.mouseEventNumber, value: evNum)
   postTagged(down)
   Thread.sleep(forTimeInterval: 0.075)
 
   let segments = points.count - 1
   let segDuration = max(90, clampedMs / segments)
   var lastPt = startPt
+  var accDx = 0.0
+  var accDy = 0.0
   for seg in 0..<segments {
     let p1 = points[seg]
     let p2 = points[seg + 1]
@@ -409,6 +449,7 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
       if SafetyController.shared.aborted {
         if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: currentMouseQuartz(), mouseButton: .left) {
           up.setIntegerValueField(.mouseEventClickState, value: 1)
+          up.setIntegerValueField(.mouseEventNumber, value: evNum)
           postTagged(up)
         }
         return false
@@ -416,10 +457,17 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
       let t = Double(i) / Double(steps)
       let ease = segments == 1 ? (0.5 - 0.5 * cos(Double.pi * t)) : t
       let pt = CGPoint(x: p1.x + (p2.x - p1.x) * ease, y: p1.y + (p2.y - p1.y) * ease)
+      accDx += Double(pt.x - lastPt.x)
+      accDy += Double(pt.y - lastPt.y)
+      let intDx = Int64(accDx.rounded())
+      let intDy = Int64(accDy.rounded())
+      accDx -= Double(intDx)
+      accDy -= Double(intDy)
       if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
         drag.setIntegerValueField(.mouseEventClickState, value: 1)
-        drag.setDoubleValueField(.mouseEventDeltaX, value: Double(pt.x - lastPt.x))
-        drag.setDoubleValueField(.mouseEventDeltaY, value: Double(pt.y - lastPt.y))
+        drag.setIntegerValueField(.mouseEventNumber, value: evNum)
+        drag.setIntegerValueField(.mouseEventDeltaX, value: intDx)
+        drag.setIntegerValueField(.mouseEventDeltaY, value: intDy)
         postTagged(drag)
         SafetyController.shared.resetHumanAnchor(pt)
       }
@@ -432,7 +480,9 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
   Thread.sleep(forTimeInterval: 0.075)
   if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left) {
     up.setIntegerValueField(.mouseEventClickState, value: 1)
+    up.setIntegerValueField(.mouseEventNumber, value: evNum)
     postTagged(up)
+    recordLeftUp(at: endPt)
   }
   SafetyController.shared.resetHumanAnchor(endPt)
   return true
@@ -445,23 +495,24 @@ func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
     guard SafetyController.shared.waitReady() else { return false }
   }
   let src = CGEventSource(stateID: .hidSystemState)
-  // QtQuick / Metal scroll views heavily damp synthetic .pixel scroll events without trackpad phase.
-  // Use native hardware wheel .line pulses: small values (<= 30) are treated directly as wheel lines,
-  // while larger values (> 30) are converted from pixel deltas (~1 line per 32px).
+  // Native hardware wheel .line pulses calibrated to macOS QtQuick/Electron/Cocoa (~10px per wheel line):
+  // - Small magnitudes (<= 30) are sent directly as wheel lines.
+  // - Larger magnitudes (> 30) are converted from pixel deltas (~1 line per 10px, capped at 240 lines ~= 2400px)
+  //   so a single scroll(dy: -1500) scrolls the requested ~1500px instead of being damped 4x-13x.
   let toLines: (Int) -> Int = { val in
     if val == 0 { return 0 }
     let mag: Int
     if abs(val) <= 30 {
       mag = abs(val)
     } else {
-      mag = max(2, min(48, Int((Double(abs(val)) / 32.0).rounded())))
+      mag = max(3, min(240, Int((Double(abs(val)) / 10.0).rounded())))
     }
     return val > 0 ? mag : -mag
   }
   let totalLineX = toLines(Int(dx))
   let totalLineY = toLines(Int(dy))
   let maxLines = max(abs(totalLineX), abs(totalLineY))
-  let pulses = max(1, min(10, Int(ceil(Double(maxLines) / 5.0))))
+  let pulses = max(1, min(20, Int(ceil(Double(maxLines) / 12.0))))
   var remX = totalLineX
   var remY = totalLineY
   for i in 0..<pulses {
@@ -476,7 +527,7 @@ func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
     }
     postTagged(ev)
     if i < pulses - 1 {
-      Thread.sleep(forTimeInterval: 0.015)
+      Thread.sleep(forTimeInterval: 0.01)
     }
   }
   return true
