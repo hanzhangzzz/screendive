@@ -6,15 +6,17 @@ Operate **any** installed desktop application on macOS—including closed, custo
 
 ![Screendive vs OpenAI Skydive Live Benchmark on Jianying Pro](./assets/screendive-vs-skydive.gif)
 
-### Head-to-Head Benchmark (Apple M4 · Jianying Pro 11.8 Closed QtQuick/Metal UI)
+### Head-to-Head Benchmark (Apple M4 · Real 30-Step Video Edit in Jianying Pro 11.8)
 
-Same machine, identical draft state, identical prompt (*drag two clips from media bin onto timeline → split middle with `Cmd+B` → export `1280×720` H.264 `.mov` with `Cmd+E`*):
+Same machine, identical draft state, identical prompt (*drag 48s 16:9 short film onto timeline → switch to 9:16 + canvas blur → split at 1/3 & 2/3 and delete middle → drag free transition → adjust volume + fade-in/out → add centered golden Chinese title → export `1280×2276` `.mov`* — zero app-specific prompts or scripts):
 
-| System | Time to Export Complete | Architecture | QtQuick Timeline Drag | License |
-| :--- | :---: | :--- | :--- | :---: |
-| OpenAI Skydive (`Skydive.app` · `sd-fast`) | **38.0s** | Proprietary WebRTC video stream (`$200/mo` Pro) | 1st-try hit | Closed |
-| **DeepSeek Harness + `screendive`** | **42.5s** *(+16s optional `ffprobe` verify)* | **Single 76 KB npm package (DSH + MCP)** | **1st-try hit** *(calibrated dwell + cubic waypoints)* | **MIT (Open Source)** |
-| Codex In-Thread Computer Use (`GPT-6.3 Astra`) | 233.5s *(3m 53s)* | General MCP `node_repl` loop | Missed drop (`"拖放未生效"`), fell back to new timeline | Closed |
+| System | Total Turns | Pure Action Time | Total Time to Export | Architecture | License |
+| :--- | :---: | :---: | :---: | :--- | :---: |
+| OpenAI Skydive (`Skydive.app` · `sd-fast`) | ~28–30 | ~35s | **96.2s** | Proprietary WebRTC video stream (`$200/mo` Pro) | Closed |
+| **Codex (`gpt-6.1-terra Low`) + `screendive@0.1.5` MCP** | **20** *(100% batched)* | **36.6s** | **126.5s** *(138.5s incl. CLI boot)* | **Single 95 KB npm package (DSH + MCP)** | **MIT (Open Source)** |
+| DeepSeek Harness (`DeepSeek-V4.1-Flash Low`) + `screendive` | 64–98 | 37.9s–49.7s | ~375s | Single npm package (DSH plugin) | **MIT (Open Source)** |
+
+*(Earlier 2-clip drag/split/export smoke benchmark: OpenAI Skydive `38.0s` vs DSH + Screendive `42.5s` vs Codex in-thread `node_repl` `233.5s`.)*
 
 ## One-Command Install
 
@@ -70,10 +72,10 @@ export SCREENDIVE_VLM_MODEL="qwen/qwen3-vl-30b-a3b-instruct"
 
 ## Why Screendive?
 
-- **Works on closed, custom-rendered apps**: Bypasses broken `AXPress` callbacks on QtQuick/Metal/OpenGL canvases (like Jianying Pro timelines) via calibrated physical pointer interpolation, dwell-drags, and menu shortcuts.
-- **High-resolution per-app capture (`ScreenCaptureKit`)**: Captures the target app's live window union (including modal export/file dialogs) + `<0.5ms` `64×64` grayscale frame-diff.
-- **Action Chunking**: Executes 1–6 ordered steps per turn and returns an automatic post-action verification screenshot.
-- **Skydive-grade safety**: Non-activating translucent top HUD pill, **Pointer Quiet Period** (touch your physical mouse to pause AI immediately), **Double-Esc emergency stop**, and **Frame-Diff Loop Breaker**.
+- **Works on closed, custom-rendered apps**: Bypasses broken `AXPress` callbacks on QtQuick/Metal/OpenGL/Electron canvases via calibrated physical pointer interpolation, integer `mouseEventDeltaX/Y` drags with accidental double-click guards, native hardware `.line` wheel scrolling, and dual-path text entry (direct ASCII keystrokes + clipboard CJK/UTF-8 paste with automatic restore).
+- **Precision visual grounding built in (<5ms local)**: Every `ScreenCaptureKit` capture (`1440px`) overlays a lightweight cyan `0..1000` coordinate ruler grid (never shown on your real screen) plus optional `2x` magnified `crop` and `<0.5ms` `64×64` grayscale frame-diff.
+- **Action Chunking & Compound Primitives**: Executes 1–8 ordered steps per turn (including compound `key(x,y)` and `type(x,y,selectAll,submit)`) and returns an automatic fast post-action verification screenshot (`~145ms`).
+- **Skydive-grade safety**: Non-activating translucent top HUD pill, **Pointer Quiet Period** (touch your physical mouse while AI is acting to pause immediately, auto-resumes cleanly), **Double-Esc emergency stop**, and **Frame-Diff Loop Breaker**.
 
 ## License
 

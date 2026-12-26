@@ -41,7 +41,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         bundleId: {
           type: 'string',
-          description: 'Target macOS bundleId, e.g. com.lemon.lvpro (Jianying Pro) or com.microsoft.Excel.',
+          description: 'Target macOS bundleId, e.g. com.apple.finder or com.microsoft.Excel.',
         },
         crop: {
           type: 'array',
@@ -56,7 +56,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'screendive_act',
     description:
-      'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app. Batch 3–8 visible steps together to minimize round-trips. `type` natively pastes Chinese/UTF-8 text reliably. Coordinates use normalized 0..1000 values across the captured window, OR omit x,y and pass semantic `target` / `fromTarget`+`toTarget` descriptions for single-roundtrip high-res VLM batch grounding. Automatically returns the post-action screenshot and frameDiff.',
+      'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app and return the updated 1440px cyan 0..1000 ruler-grid screenshot. Supports compound `key` (optional x,y to click before pressing), compound `type` (optional x,y,count,selectAll,submit; ASCII via keystrokes, non-ASCII/CJK via clipboard paste), and adaptive `scroll` (wheel lines if |dy|<=30, pixel deltas if |dy|>30). Coordinates use normalized 0..1000 values across the captured window, OR pass semantic `target` / `fromTarget`+`toTarget` for optional VLM grounding.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
