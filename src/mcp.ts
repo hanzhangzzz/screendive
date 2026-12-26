@@ -33,7 +33,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'screendive_observe',
     description:
-      'Activate and capture a high-resolution live window screenshot of a macOS application by bundleId, returning the JPEG image, AX hints, active menu shortcuts, and frameDiff.',
+      'Activate and capture a high-resolution live window screenshot of a macOS application by bundleId with a built-in cyan 0..1000 coordinate ruler grid. Optionally pass `crop: [x1, y1, x2, y2]` (normalized 0..1000) for an instant 2x magnified close-up with original-window coordinate labels.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -43,13 +43,20 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'string',
           description: 'Target macOS bundleId, e.g. com.lemon.lvpro (Jianying Pro) or com.microsoft.Excel.',
         },
+        crop: {
+          type: 'array',
+          minItems: 4,
+          maxItems: 4,
+          items: { type: 'number' },
+          description: 'Optional [x1, y1, x2, y2] normalized 0..1000 sub-region for instant 2x high-res zoom.',
+        },
       },
     },
   },
   {
     name: 'screendive_act',
     description:
-      'Execute 1 to 6 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app. Coordinates use normalized 0..1000 values across the captured window, OR omit x,y and pass semantic `target` / `fromTarget`+`toTarget` descriptions for single-roundtrip high-res VLM batch grounding. Automatically returns the post-action screenshot and frameDiff.',
+      'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app. Batch 3–8 visible steps together to minimize round-trips. `type` natively pastes Chinese/UTF-8 text reliably. Coordinates use normalized 0..1000 values across the captured window, OR omit x,y and pass semantic `target` / `fromTarget`+`toTarget` descriptions for single-roundtrip high-res VLM batch grounding. Automatically returns the post-action screenshot and frameDiff.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -63,7 +70,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         actions: {
           type: 'array',
           minItems: 1,
-          maxItems: 6,
+          maxItems: 8,
           items: {
             type: 'object',
             required: ['type'],
@@ -222,7 +229,14 @@ export class ScreendiveMcpServer {
 
     if (toolName === 'screendive_observe') {
       const bundleId = String(args.bundleId ?? '')
-      const obs = await this.engine.observe(bundleId, { activate: true })
+      const rawCrop = Array.isArray(args.crop) && args.crop.length === 4
+        ? ([Number(args.crop[0]), Number(args.crop[1]), Number(args.crop[2]), Number(args.crop[3])] as const)
+        : undefined
+      const obs = await this.engine.observe(bundleId, {
+        activate: !rawCrop,
+        fast: Boolean(rawCrop),
+        ...(rawCrop ? { crop: rawCrop } : {}),
+      })
       return {
         content: [
           { type: 'text', text: formatObsText(obs) },

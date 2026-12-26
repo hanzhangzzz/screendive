@@ -28,17 +28,29 @@ describe('AccessPolicy', () => {
 })
 
 describe('LoopBreaker (Frame-Diff guard)', () => {
-  it('blocks repeated coordinate clicks when previous frameDiff < 0.85', () => {
+  it('blocks repeated coordinate clicks when previous frameDiff < 0.06', () => {
     const lb = new LoopBreaker()
     expect(lb.checkAndRecord('com.lemon.lvpro', -1, { kind: 'click', x: 450, y: 100 }).blocked).toBe(false)
-    // Next turn: screen barely changed (frameDiff = 0.22) and model tries clicking (452, 103) again
-    const second = lb.checkAndRecord('com.lemon.lvpro', 0.22, { kind: 'click', x: 452, y: 103 })
+    // Next turn: screen barely changed (frameDiff = 0.02) and model tries clicking (452, 103) again
+    const second = lb.checkAndRecord('com.lemon.lvpro', 0.02, { kind: 'click', x: 452, y: 103 })
     expect(second.blocked).toBe(true)
     expect(second.warning).toMatch(/Frame-Diff Loop Breaker blocked/)
 
-    // Clicking a completely different control is permitted with warning
-    const diffTarget = lb.checkAndRecord('com.lemon.lvpro', 0.22, { kind: 'click', x: 960, y: 15 })
+    // Clicking a completely different control is permitted without false warning
+    const diffTarget = lb.checkAndRecord('com.lemon.lvpro', 0.02, { kind: 'click', x: 960, y: 15 })
     expect(diffTarget.blocked).toBe(false)
+    expect(diffTarget.warning).toBeUndefined()
+  })
+
+  it('warns on 2nd tiny no-op drag and blocks 3rd repeated drag on the same slider', () => {
+    const lb = new LoopBreaker()
+    expect(lb.checkAndRecord('com.lemon.lvpro', -1, { kind: 'drag', x: 760, y: 246 }).blocked).toBe(false)
+    const second = lb.checkAndRecord('com.lemon.lvpro', 0.04, { kind: 'drag', x: 763, y: 246 })
+    expect(second.blocked).toBe(false)
+    expect(second.warning).toMatch(/slider track|numeric box/)
+    const third = lb.checkAndRecord('com.lemon.lvpro', 0.02, { kind: 'drag', x: 765, y: 246 })
+    expect(third.blocked).toBe(true)
+    expect(third.warning).toMatch(/STOP dragging/)
   })
 })
 

@@ -13,9 +13,17 @@ final class SafetyController {
   private let lock = NSLock()
   private var _aborted = false
   private var _quietUntil: CFAbsoluteTime = 0
+  private var _quietGen: UInt64 = 0
+  private var _busy = false
   private var lastEscTime: CFAbsoluteTime = 0
   private var lastHumanPt: CGPoint?
   var eventTap: CFMachPort?
+
+  func setBusy(_ busy: Bool) {
+    lock.lock()
+    _busy = busy
+    lock.unlock()
+  }
 
   var aborted: Bool {
     lock.lock(); defer { lock.unlock() }
@@ -26,12 +34,14 @@ final class SafetyController {
     lock.lock()
     _aborted = false
     _quietUntil = 0
+    _quietGen &+= 1
     lock.unlock()
   }
 
   func triggerAbort() {
     lock.lock()
     _aborted = true
+    _quietGen &+= 1
     lock.unlock()
     releaseMouseIfNeeded()
     HUD.shared.show(
@@ -59,14 +69,28 @@ final class SafetyController {
     if let prev = lastHumanPt {
       let dist = hypot(pt.x - prev.x, pt.y - prev.y)
       if dist > 18 {
-        _quietUntil = CFAbsoluteTimeGetCurrent() + 2.2
         lastHumanPt = pt
+        if !_busy {
+          lock.unlock()
+          return
+        }
+        _quietUntil = CFAbsoluteTimeGetCurrent() + 1.8
+        _quietGen &+= 1
+        let gen = _quietGen
         lock.unlock()
         HUD.shared.show(
           "⏸ 检测到移动鼠标，自动暂停让权...",
           bg: NSColor(calibratedRed: 0.72, green: 0.48, blue: 0.06, alpha: 0.92),
           saveActive: false
         )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.85) {
+          self.lock.lock()
+          let stillSame = (self._quietGen == gen && !self._aborted && CFAbsoluteTimeGetCurrent() >= self._quietUntil)
+          self.lock.unlock()
+          if stillSame {
+            HUD.shared.restoreActiveStyle()
+          }
+        }
         return
       }
     } else {
@@ -126,7 +150,8 @@ final class SafetyController {
         return Unmanaged.passUnretained(event)
       }
       if type == .keyDown {
-        if event.getIntegerValueField(.keyboardEventKeycode) == 53 {
+        if event.getIntegerValueField(.keyboardEventKeycode) == 53
+          && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
           SafetyController.shared.handleEscPress()
         }
       } else if type == .mouseMoved || type == .leftMouseDragged {
@@ -332,7 +357,7 @@ func smoothMove(to dst: CGPoint, durationMs: Int = 180) -> Bool {
 }
 
 func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [String] = []) -> Bool {
-  guard smoothMove(to: pt, durationMs: 170) else { return false }
+  guard smoothMove(to: pt, durationMs: 110) else { return false }
   let src = CGEventSource(stateID: .hidSystemState)
   let btn: CGMouseButton = right ? .right : .left
   let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
@@ -348,32 +373,33 @@ func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [St
       down.setIntegerValueField(.mouseEventClickState, value: Int64(c))
       up.setIntegerValueField(.mouseEventClickState, value: Int64(c))
       postTagged(down)
-      Thread.sleep(forTimeInterval: 0.045)
+      Thread.sleep(forTimeInterval: 0.03)
       postTagged(up)
     }
-    if c < count { Thread.sleep(forTimeInterval: 0.06) }
+    if c < count { Thread.sleep(forTimeInterval: 0.05) }
   }
   SafetyController.shared.resetHumanAnchor(pt)
   return true
 }
 
-func performDrag(points: [CGPoint], durationMs: Int = 520) -> Bool {
+func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
   guard points.count >= 2 else { return false }
+  let clampedMs = max(240, min(650, durationMs))
   let startPt = points[0]
-  guard smoothMove(to: startPt, durationMs: 180) else { return false }
+  guard smoothMove(to: startPt, durationMs: 110) else { return false }
   let src = CGEventSource(stateID: .hidSystemState)
   guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left) else {
     return false
   }
   postTagged(down)
-  Thread.sleep(forTimeInterval: 0.09)
+  Thread.sleep(forTimeInterval: 0.065)
 
   let segments = points.count - 1
-  let segDuration = max(80, durationMs / segments)
+  let segDuration = max(80, clampedMs / segments)
   for seg in 0..<segments {
     let p1 = points[seg]
     let p2 = points[seg + 1]
-    let steps = max(12, segDuration / 14)
+    let steps = max(12, segDuration / 12)
     let stepSleep = Double(segDuration) / 1000.0 / Double(steps)
     for i in 1...steps {
       if SafetyController.shared.aborted {
@@ -394,7 +420,7 @@ func performDrag(points: [CGPoint], durationMs: Int = 520) -> Bool {
   }
 
   let endPt = points.last!
-  Thread.sleep(forTimeInterval: 0.09)
+  Thread.sleep(forTimeInterval: 0.065)
   if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left) {
     postTagged(up)
   }
@@ -404,7 +430,7 @@ func performDrag(points: [CGPoint], durationMs: Int = 520) -> Bool {
 
 func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
   if let targetPt = pt {
-    guard smoothMove(to: targetPt, durationMs: 140) else { return false }
+    guard smoothMove(to: targetPt, durationMs: 90) else { return false }
   } else {
     guard SafetyController.shared.waitReady() else { return false }
   }
@@ -423,7 +449,8 @@ let KEY_CODES: [String: CGKeyCode] = [
   "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36,
   "enter": 36, "l": 37, "j": 38, "k": 40, ";": 41, ",": 43, "/": 44, "n": 45, "m": 46,
   ".": 47, "tab": 48, "space": 49, "backspace": 51, "delete": 51, "escape": 53,
-  "esc": 53, "left": 123, "right": 124, "down": 125, "up": 126,
+  "esc": 53, "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121,
+  "left": 123, "right": 124, "down": 125, "up": 126,
 ]
 
 func performKey(_ keyName: String, mods: [String], pid: pid_t? = nil) -> Bool {
@@ -443,28 +470,101 @@ func performKey(_ keyName: String, mods: [String], pid: pid_t? = nil) -> Bool {
   return false
 }
 
-/// Chunked UTF-16 typing (<= 12 code units per event) to prevent macOS kernel truncation above 20 chars.
-func performTypeText(_ text: String) -> Bool {
-  guard SafetyController.shared.waitReady() else { return false }
-  let src = CGEventSource(stateID: .hidSystemState)
-  let utf16 = Array(text.utf16)
-  let chunkSize = 12
-  var idx = 0
-  while idx < utf16.count {
-    if !SafetyController.shared.waitReady() { return false }
-    let end = min(idx + chunkSize, utf16.count)
-    var slice = Array(utf16[idx..<end])
-    guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-          let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+let SHIFT_KEY_CODES: [Character: CGKeyCode] = [
+  "!": 18, "@": 19, "#": 20, "$": 21, "%": 23, "^": 22, "&": 26, "*": 28,
+  "(": 25, ")": 29, "_": 27, "+": 24, "{": 33, "}": 30, "|": 42, ":": 41,
+  "\"": 39, "<": 43, ">": 47, "?": 44, "~": 50,
+]
+
+let EXTRA_ASCII_KEY_CODES: [Character: CGKeyCode] = [
+  " ": 49, "'": 39, "\\": 42, "`": 50, "\n": 36, "\t": 48,
+]
+
+func typeAsciiChar(_ ch: Character, src: CGEventSource?) -> Bool {
+  var kc: CGKeyCode?
+  var flags: CGEventFlags = []
+  if let shifted = SHIFT_KEY_CODES[ch] {
+    kc = shifted
+    flags = .maskShift
+  } else if let extra = EXTRA_ASCII_KEY_CODES[ch] {
+    kc = extra
+  } else if ch.isUppercase, let lower = ch.lowercased().first, let code = KEY_CODES[String(lower)] {
+    kc = code
+    flags = .maskShift
+  } else if let code = KEY_CODES[String(ch)] {
+    kc = code
+  }
+
+  if let virtualKey = kc {
+    guard let down = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: virtualKey, keyDown: false) else {
       return false
     }
-    down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-    up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
+    down.flags = flags
+    up.flags = flags
     postTagged(down)
     Thread.sleep(forTimeInterval: 0.012)
     postTagged(up)
-    Thread.sleep(forTimeInterval: 0.012)
-    idx = end
+    Thread.sleep(forTimeInterval: 0.01)
+    return true
+  }
+
+  var utf16 = Array(String(ch).utf16)
+  guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+        let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else {
+    return false
+  }
+  down.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+  up.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: &utf16)
+  postTagged(down)
+  Thread.sleep(forTimeInterval: 0.012)
+  postTagged(up)
+  Thread.sleep(forTimeInterval: 0.01)
+  return true
+}
+
+/// Native UTF-8 text entry:
+/// - Pure ASCII text uses real virtual-key CGEvents so numeric spinboxes, QtQuick fields,
+///   and system dialogs that ignore Cmd+V accept values (like `-3.0`, `0.8`) reliably.
+/// - Non-ASCII (Chinese/CJK/Unicode) uses clipboard paste (Cmd+V, preserving prior clipboard string).
+func performTypeText(_ text: String) -> Bool {
+  guard SafetyController.shared.waitReady() else { return false }
+  if text.isEmpty { return true }
+
+  let hasNonAscii = text.unicodeScalars.contains { !$0.isASCII }
+  if hasNonAscii {
+    var prevString: String?
+    var writtenCount: Int = -1
+    DispatchQueue.main.sync {
+      let pb = NSPasteboard.general
+      prevString = pb.string(forType: .string)
+      pb.clearContents()
+      pb.setString(text, forType: .string)
+      writtenCount = pb.changeCount
+    }
+    Thread.sleep(forTimeInterval: 0.035)
+    let ok = performKey("v", mods: ["cmd"])
+    Thread.sleep(forTimeInterval: 0.14)
+    if writtenCount >= 0 {
+      let savedPrev = prevString
+      let expectedCount = writtenCount
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+        let pb = NSPasteboard.general
+        if pb.changeCount == expectedCount {
+          pb.clearContents()
+          if let prev = savedPrev {
+            pb.setString(prev, forType: .string)
+          }
+        }
+      }
+    }
+    return ok
+  }
+
+  let src = CGEventSource(stateID: .hidSystemState)
+  for ch in text {
+    if !SafetyController.shared.waitReady() { return false }
+    if !typeAsciiChar(ch, src: src) { return false }
   }
   return true
 }
@@ -556,12 +656,163 @@ func collectAXSummary(_ pid: pid_t) -> (hints: [String], menuShortcuts: [String]
   return (hints, shortcuts, frames)
 }
 
-func captureAppRegion(bundleId: String, maxDimension: Double, outPath: String?) async -> [String: Any] {
+/// Draw a lightweight, high-precision normalized 0..1000 coordinate grid & edge ruler onto a screenshot
+/// for the vision model (never shown on the user's real screen; frameDiff is computed on the raw image first).
+func drawCoordinateGridOverlay(
+  image: CGImage,
+  nx1: Double,
+  ny1: Double,
+  nx2: Double,
+  ny2: Double
+) -> CGImage {
+  let w = image.width
+  let h = image.height
+  guard w > 40, h > 40 else { return image }
+  let spanX = max(1.0, nx2 - nx1)
+  let spanY = max(1.0, ny2 - ny1)
+
+  guard let rep = NSBitmapImageRep(
+    bitmapDataPlanes: nil,
+    pixelsWide: w,
+    pixelsHigh: h,
+    bitsPerSample: 8,
+    samplesPerPixel: 4,
+    hasAlpha: true,
+    isPlanar: false,
+    colorSpaceName: .deviceRGB,
+    bytesPerRow: 0,
+    bitsPerPixel: 0
+  ) else { return image }
+
+  guard let gctx = NSGraphicsContext(bitmapImageRep: rep) else { return image }
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = gctx
+  let cg = gctx.cgContext
+
+  // Draw raw screenshot first (CGContext origin is bottom-left)
+  cg.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+  // Flip coordinate system to top-left origin so y=0 is top, y=1000 is bottom
+  cg.saveGState()
+  cg.translateBy(x: 0, y: CGFloat(h))
+  cg.scaleBy(x: 1, y: -1)
+
+  // Choose clean step based on span (100/50 for full window, 25/10 for zoomed crop)
+  let majorStepX: Double = spanX <= 220 ? 20 : (spanX <= 450 ? 50 : 100)
+  let minorStepX: Double = majorStepX / 2.0
+  let majorStepY: Double = spanY <= 220 ? 20 : (spanY <= 450 ? 50 : 100)
+  let minorStepY: Double = majorStepY / 2.0
+
+  // Minor faint dashed lines
+  cg.setStrokeColor(NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.11).cgColor)
+  cg.setLineWidth(0.75)
+  cg.setLineDash(phase: 0, lengths: [3, 4])
+  var vx = ceil(nx1 / minorStepX) * minorStepX
+  while vx < nx2 {
+    if abs(vx.truncatingRemainder(dividingBy: majorStepX)) > 0.01 {
+      let px = CGFloat((vx - nx1) / spanX) * CGFloat(w)
+      cg.move(to: CGPoint(x: px, y: 0))
+      cg.addLine(to: CGPoint(x: px, y: CGFloat(h)))
+    }
+    vx += minorStepX
+  }
+  var vy = ceil(ny1 / minorStepY) * minorStepY
+  while vy < ny2 {
+    if abs(vy.truncatingRemainder(dividingBy: majorStepY)) > 0.01 {
+      let py = CGFloat((vy - ny1) / spanY) * CGFloat(h)
+      cg.move(to: CGPoint(x: 0, y: py))
+      cg.addLine(to: CGPoint(x: CGFloat(w), y: py))
+    }
+    vy += minorStepY
+  }
+  cg.strokePath()
+
+  // Major cyan grid lines
+  cg.setLineDash(phase: 0, lengths: [])
+  cg.setStrokeColor(NSColor(srgbRed: 0.0, green: 0.90, blue: 1.0, alpha: 0.24).cgColor)
+  cg.setLineWidth(1.0)
+  vx = ceil(nx1 / majorStepX) * majorStepX
+  while vx < nx2 {
+    if vx > nx1 + 1 {
+      let px = CGFloat((vx - nx1) / spanX) * CGFloat(w)
+      cg.move(to: CGPoint(x: px, y: 0))
+      cg.addLine(to: CGPoint(x: px, y: CGFloat(h)))
+    }
+    vx += majorStepX
+  }
+  vy = ceil(ny1 / majorStepY) * majorStepY
+  while vy < ny2 {
+    if vy > ny1 + 1 {
+      let py = CGFloat((vy - ny1) / spanY) * CGFloat(h)
+      cg.move(to: CGPoint(x: 0, y: py))
+      cg.addLine(to: CGPoint(x: CGFloat(w), y: py))
+    }
+    vy += majorStepY
+  }
+  cg.strokePath()
+  cg.restoreGState()
+
+  // Edge coordinate labels in upright (unflipped) AppKit coordinates
+  let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .bold)
+  let attrs: [NSAttributedString.Key: Any] = [
+    .font: font,
+    .foregroundColor: NSColor(srgbRed: 0.35, green: 0.96, blue: 1.0, alpha: 0.98),
+  ]
+  let pillBg = NSColor(srgbRed: 0.03, green: 0.06, blue: 0.12, alpha: 0.80).cgColor
+
+  // topY is distance from top edge (0..h); convert to bottom-left AppKit Y
+  func drawLabel(_ text: String, x: CGFloat, topY: CGFloat) {
+    let ns = text as NSString
+    let sz = ns.size(withAttributes: attrs)
+    let appY = CGFloat(h) - topY - sz.height
+    let rect = CGRect(x: x - 2, y: appY - 1, width: sz.width + 4, height: sz.height + 2)
+    cg.setFillColor(pillBg)
+    cg.fill(rect)
+    ns.draw(at: NSPoint(x: x, y: appY), withAttributes: attrs)
+  }
+
+  // Top & bottom X-axis labels
+  vx = ceil(nx1 / majorStepX) * majorStepX
+  while vx < nx2 {
+    if vx > nx1 + 1 {
+      let px = CGFloat((vx - nx1) / spanX) * CGFloat(w)
+      let label = "\(Int(vx.rounded()))"
+      drawLabel(label, x: min(CGFloat(w) - 28, max(2, px + 2)), topY: 2)
+      drawLabel(label, x: min(CGFloat(w) - 28, max(2, px + 2)), topY: CGFloat(h) - 16)
+    }
+    vx += majorStepX
+  }
+
+  // Left & right Y-axis labels
+  vy = ceil(ny1 / majorStepY) * majorStepY
+  while vy < ny2 {
+    if vy > ny1 + 1 {
+      let py = CGFloat((vy - ny1) / spanY) * CGFloat(h)
+      let label = "\(Int(vy.rounded()))"
+      drawLabel(label, x: 2, topY: min(CGFloat(h) - 16, max(16, py + 2)))
+      drawLabel(label, x: CGFloat(w) - 28, topY: min(CGFloat(h) - 16, max(16, py + 2)))
+    }
+    vy += majorStepY
+  }
+
+  NSGraphicsContext.restoreGraphicsState()
+  return rep.cgImage ?? image
+}
+
+func captureAppRegion(
+  bundleId: String,
+  maxDimension: Double,
+  outPath: String?,
+  includeAX: Bool = true,
+  drawGrid: Bool = true,
+  cropNorm: [Double]? = nil
+) async -> [String: Any] {
   guard let app = findTargetApp(bundleId) else {
     return ["ok": false, "error": "app_not_running", "bundleId": bundleId]
   }
   let pid = app.processIdentifier
-  let summary = collectAXSummary(pid)
+  let summary: (hints: [String], menuShortcuts: [String], windowFrames: [[Double]]) =
+    includeAX ? collectAXSummary(pid) : ([], [], [])
 
   do {
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -579,18 +830,37 @@ func captureAppRegion(bundleId: String, maxDimension: Double, outPath: String?) 
     let clipped = unionRect.intersection(disp.frame)
     HUD.shared.moveToDisplayHostingQuartz(x: clipped.origin.x, width: clipped.width, y: clipped.origin.y)
 
+    var nx1 = 0.0, ny1 = 0.0, nx2 = 1000.0, ny2 = 1000.0
+    if let c = cropNorm, c.count == 4 {
+      nx1 = max(0.0, min(990.0, c[0]))
+      ny1 = max(0.0, min(990.0, c[1]))
+      nx2 = max(nx1 + 10.0, min(1000.0, c[2]))
+      ny2 = max(ny1 + 10.0, min(1000.0, c[3]))
+    }
+
+    let subRect = CGRect(
+      x: clipped.origin.x + (nx1 / 1000.0) * clipped.width,
+      y: clipped.origin.y + (ny1 / 1000.0) * clipped.height,
+      width: ((nx2 - nx1) / 1000.0) * clipped.width,
+      height: ((ny2 - ny1) / 1000.0) * clipped.height
+    )
+
     let localRect = CGRect(
-      x: clipped.origin.x - disp.frame.origin.x,
-      y: clipped.origin.y - disp.frame.origin.y,
-      width: clipped.width,
-      height: clipped.height
+      x: subRect.origin.x - disp.frame.origin.x,
+      y: subRect.origin.y - disp.frame.origin.y,
+      width: subRect.width,
+      height: subRect.height
     )
 
     let myPid = ProcessInfo.processInfo.processIdentifier
     let myWins = content.windows.filter { $0.owningApplication?.processID == myPid }
     let filter = SCContentFilter(display: disp, excludingWindows: myWins)
 
-    let capScale = min(1.0, CGFloat(maxDimension) / max(localRect.width, localRect.height))
+    let isCropped = (nx1 > 0 || ny1 > 0 || nx2 < 1000 || ny2 < 1000)
+    // For cropped magnifier views, render at 2x Retina native detail up to maxDimension
+    let capScale: CGFloat = isCropped
+      ? min(2.0, CGFloat(maxDimension) / max(localRect.width, localRect.height))
+      : min(1.0, CGFloat(maxDimension) / max(localRect.width, localRect.height))
     let cfg = SCStreamConfiguration()
     cfg.sourceRect = localRect
     cfg.width = max(1, Int((localRect.width * capScale).rounded()))
@@ -598,33 +868,38 @@ func captureAppRegion(bundleId: String, maxDimension: Double, outPath: String?) 
     cfg.scalesToFit = true
     cfg.showsCursor = false
 
-    let cgImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-    let frameDiff = FrameDiffTracker.shared.computeAndStore(bundleId: bundleId, image: cgImg)
+    let rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    let frameDiff = isCropped ? -1.0 : FrameDiffTracker.shared.computeAndStore(bundleId: bundleId, image: rawImg)
+    let outImg = drawGrid ? drawCoordinateGridOverlay(image: rawImg, nx1: nx1, ny1: ny1, nx2: nx2, ny2: ny2) : rawImg
 
     let data = NSMutableData()
     guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
       return ["ok": false, "error": "jpeg_encode_failed"]
     }
-    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.82]
-    CGImageDestinationAddImage(dest, cgImg, opts as CFDictionary)
+    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.84]
+    CGImageDestinationAddImage(dest, outImg, opts as CFDictionary)
     CGImageDestinationFinalize(dest)
 
     if let path = outPath, !path.isEmpty {
       try (data as Data).write(to: URL(fileURLWithPath: path))
     }
 
-    return [
+    var resp: [String: Any] = [
       "ok": true,
       "bundleId": bundleId,
       "pid": pid,
       "region": [Double(clipped.origin.x), Double(clipped.origin.y), Double(clipped.width), Double(clipped.height)],
-      "imageSize": [cgImg.width, cgImg.height],
+      "imageSize": [outImg.width, outImg.height],
       "bytes": data.length,
       "frameDiff": (frameDiff * 100).rounded() / 100,
       "axHints": summary.hints,
       "menuShortcuts": summary.menuShortcuts,
       "jpegBase64": (data as Data).base64EncodedString(),
     ]
+    if isCropped {
+      resp["crop"] = [nx1, ny1, nx2, ny2]
+    }
+    return resp
   } catch {
     return ["ok": false, "error": "\(error)"]
   }
@@ -718,27 +993,50 @@ DispatchQueue.global(qos: .userInitiated).async {
       }
       if !app.isActive {
         app.activate()
-        Thread.sleep(forTimeInterval: 0.3)
+        Thread.sleep(forTimeInterval: 0.22)
       }
-      let summary = collectAXSummary(app.processIdentifier)
-      emitJSON([
-        "ok": true,
-        "bundleId": bid,
-        "pid": app.processIdentifier,
-        "name": app.localizedName ?? "",
-        "axHints": summary.hints,
-        "menuShortcuts": summary.menuShortcuts,
-        "windowFrames": summary.windowFrames,
-      ])
+      let fast = (req["fast"] as? Bool) ?? false
+      if fast {
+        emitJSON([
+          "ok": true,
+          "bundleId": bid,
+          "pid": app.processIdentifier,
+          "name": app.localizedName ?? "",
+        ])
+      } else {
+        let summary = collectAXSummary(app.processIdentifier)
+        emitJSON([
+          "ok": true,
+          "bundleId": bid,
+          "pid": app.processIdentifier,
+          "name": app.localizedName ?? "",
+          "axHints": summary.hints,
+          "menuShortcuts": summary.menuShortcuts,
+          "windowFrames": summary.windowFrames,
+        ])
+      }
 
     case "capture":
       let bid = (req["bundleId"] as? String) ?? ""
       let maxDim = (req["maxDimension"] as? NSNumber)?.doubleValue ?? 1344.0
       let outPath = req["path"] as? String
+      let includeAX = (req["includeAX"] as? Bool) ?? true
+      let drawGrid = (req["grid"] as? Bool) ?? true
+      var cropNorm: [Double]? = nil
+      if let rawCrop = req["crop"] as? [NSNumber], rawCrop.count == 4 {
+        cropNorm = rawCrop.map { $0.doubleValue }
+      }
       let sem = DispatchSemaphore(value: 0)
       var out: [String: Any] = [:]
       Task {
-        out = await captureAppRegion(bundleId: bid, maxDimension: maxDim, outPath: outPath)
+        out = await captureAppRegion(
+          bundleId: bid,
+          maxDimension: maxDim,
+          outPath: outPath,
+          includeAX: includeAX,
+          drawGrid: drawGrid,
+          cropNorm: cropNorm
+        )
         sem.signal()
       }
       sem.wait()
@@ -749,7 +1047,9 @@ DispatchQueue.global(qos: .userInitiated).async {
       let x = (req["x"] as? NSNumber)?.doubleValue ?? 0
       let y = (req["y"] as? NSNumber)?.doubleValue ?? 0
       let ms = (req["durationMs"] as? NSNumber)?.intValue ?? 180
+      SafetyController.shared.setBusy(true)
       let ok = smoothMove(to: CGPoint(x: x, y: y), durationMs: ms)
+      SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "click":
@@ -759,7 +1059,9 @@ DispatchQueue.global(qos: .userInitiated).async {
       let right = ((req["button"] as? String) == "right")
       let count = (req["count"] as? NSNumber)?.intValue ?? 1
       let mods = (req["mods"] as? [String]) ?? []
+      SafetyController.shared.setBusy(true)
       let ok = performClick(at: CGPoint(x: x, y: y), right: right, count: count, mods: mods)
+      SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "drag":
@@ -775,7 +1077,9 @@ DispatchQueue.global(qos: .userInitiated).async {
         pts = [CGPoint(x: x1, y: y1), CGPoint(x: x2, y: y2)]
       }
       let ms = (req["durationMs"] as? NSNumber)?.intValue ?? 520
+      SafetyController.shared.setBusy(true)
       let ok = performDrag(points: pts, durationMs: ms)
+      SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "scroll":
@@ -786,7 +1090,9 @@ DispatchQueue.global(qos: .userInitiated).async {
       if let x = (req["x"] as? NSNumber)?.doubleValue, let y = (req["y"] as? NSNumber)?.doubleValue {
         pt = CGPoint(x: x, y: y)
       }
+      SafetyController.shared.setBusy(true)
       let ok = performScroll(at: pt, dx: dx, dy: dy)
+      SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "key":
@@ -797,13 +1103,17 @@ DispatchQueue.global(qos: .userInitiated).async {
       if let bid = req["bundleId"] as? String, !bid.isEmpty, (req["background"] as? Bool) == true {
         targetPid = findTargetApp(bid)?.processIdentifier
       }
+      SafetyController.shared.setBusy(true)
       let ok = performKey(k, mods: mods, pid: targetPid)
+      SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "type":
       if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       let t = (req["text"] as? String) ?? ""
+      SafetyController.shared.setBusy(true)
       let ok = performTypeText(t)
+      SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "quit":

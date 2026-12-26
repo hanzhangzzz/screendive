@@ -30,7 +30,10 @@ describe('ScreendiveMcpServer (single-package MCP entry)', () => {
       input.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'screendive_apps', arguments: {} } }) + '\n')
       input.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'screendive_stop', arguments: { reason: 'mcp-test' } } }) + '\n')
 
-      await new Promise((r) => setTimeout(r, 900))
+      const deadline = Date.now() + 3000
+      while (replies.length < 4 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 50))
+      }
 
       expect(replies.length).toBe(4)
       expect((replies[0].result as { serverInfo: { name: string } }).serverInfo.name).toBe('screendive')

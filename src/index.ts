@@ -32,11 +32,12 @@ export const Config: z<Config> = z.object({
 })
 
 const SYSTEM_GUIDANCE = [
-  'For ANY native macOS desktop GUI task (especially custom-rendered apps like Jianying/CapCut `com.lemon.lvpro`, Excel, Blender), ALWAYS use `screendive_*` tools directly — NEVER load `computer-use` skill or `cua_run_code`, which lack physical drag and ScreenCaptureKit access.',
-  '1) Call `screendive_apps` once (or go straight to `screendive_observe` if you already know the bundleId such as `com.lemon.lvpro`) to capture the live window image, AX hints, and menu shortcuts.',
-  '2) NEVER call `bash`, Python, or `read_image` to crop, measure, or OCR screenshots, and never inspect `node_modules`. Screenshots are delivered directly to your vision input, and passing `target` (for click/scroll) or `fromTarget` + `toTarget` (for drag) invokes Screendive’s built-in high-resolution VLM grounding (~5px accuracy) in a single round-trip.',
-  '3) Use `screendive_act` Action Chunking (1 to 6 sequential actions per call): batch independent steps on the same screen together (e.g. two drags + a wait, or click + `key` shortcut), and end a batch right after any action that opens a modal/dialog (such as `Cmd+E` export).',
-  '4) For keyboard shortcuts (`key` action), pass `key` (e.g. `"b"`, `"e"`, `"return"`) and `mods` (e.g. `["cmd"]`). If the user triggers Double-Esc Emergency Stop, stop immediately and wait for new instructions.',
+  'For ANY native macOS desktop GUI task (especially custom-rendered apps like Jianying/CapCut `com.lemon.lvpro`, Excel, Blender), ALWAYS use `screendive_*` tools directly — NEVER load `computer-use` skill or `cua_run_code`.',
+  '1) Every `screendive_act` call ALREADY returns the updated full high-res screenshot with a precision cyan `0..1000` coordinate ruler (major lines every 100, dashed every 50). Read `(x, y)` directly from that screenshot — DO NOT call `screendive_observe` or `crop` repeatedly to double-check completed steps! Reserve `screendive_observe(crop)` STRICTLY as a rare fallback when a click actually missed or tiny text is unreadable. NEVER call `bash`, `screencapture`, `sips`, `cliclick`, `osascript`, `pbcopy`, or `read_image`.',
+  '2) `type` natively enters ASCII (numbers/text) via real keystrokes and Chinese/UTF-8 via instant clipboard paste — pass `{"type":"type","text":"..."}` directly inside a batch like `[click(count:2), key("a", mods:["cmd"]), type("..."), key("return")]`.',
+  '3) MINIMIZE TURN COUNT VIA AGGRESSIVE BATCHING (target 3–8 actions per `screendive_act` call): NEVER send 1 action per turn when the next steps are already visible! Combine multi-step sequences into ONE call (e.g. `[click 1/3 ruler, key cmd+b, click 2/3 ruler, key cmd+b, click middle clip, key backspace]`, or `[click volume(count:2), key cmd+a, type "-3.0", key return, click fade-in track, click fade-out track]`, or `[click title field, key cmd+a, type "羊年竖屏二创", click export btn]`). NEVER append redundant `wait` after click/drag/key/type (auto-settled); only `wait` for an actual export progress bar. Once a step meets the user requirement, move immediately to the next step — do not spend extra turns micro-polishing.',
+  '4) Use bold scroll deltas (`dy: -1000` to `-1500`) in one action instead of multiple small scrolls. For sliders/numeric fields, prefer double-clicking the numeric box + typing or clicking directly on the slider track.',
+  '5) For keyboard shortcuts (`key` action), pass `key` (e.g. `"b"`, `"e"`, `"return"`, `"backspace"`) and `mods` (e.g. `["cmd"]`). Stop immediately if the user triggers Double-Esc.',
 ].join(' ')
 
 interface SavedShotRef {
@@ -50,7 +51,7 @@ interface SavedShotRef {
 function formatObservationSummary(obs: WindowObservation): string {
   const lines = [
     `app: ${obs.bundleId} (pid=${obs.pid}, rev=${obs.revision})`,
-    `windowRegion: [${obs.region.join(', ')}] | image: ${obs.imageSize[0]}x${obs.imageSize[1]} | frameDiff: ${obs.frameDiff}`,
+    `windowRegion: [${obs.region.join(', ')}] | image: ${obs.imageSize[0]}x${obs.imageSize[1]} | frameDiff: ${obs.frameDiff}${obs.crop ? ` | magnifiedCrop: [${obs.crop.join(', ')}] (grid labels are original 0..1000 window coords)` : ' | grid: cyan 0..1000 ruler'}`,
   ]
   if (obs.warning) lines.push(`warning: ${obs.warning}`)
   if (obs.axHints.length > 0) lines.push(`axHints: ${obs.axHints.slice(0, 25).join(' | ')}`)
@@ -161,9 +162,14 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.tools.register(defineTool({
     name: 'screendive_observe',
-    description: 'Activate and capture a high-resolution live window screenshot of a macOS application by bundleId, returning the image, AX text hints, and active menu shortcuts.',
+    description: 'Activate and capture a high-resolution live window screenshot of a macOS application by bundleId with a built-in cyan 0..1000 coordinate ruler grid. Optionally pass `crop: [x1, y1, x2, y2]` (normalized 0..1000) to get an instant 2x magnified close-up with original-window coordinate labels.',
     parameters: {
       bundleId: { type: 'string', required: true, description: 'Target macOS bundle identifier, e.g. com.lemon.lvpro or com.microsoft.Excel.' },
+      crop: {
+        type: 'array',
+        description: 'Optional [x1, y1, x2, y2] normalized 0..1000 sub-region for instant 2x high-res zoom with original window coordinates (replaces bash/sips cropping).',
+        items: { type: 'number' },
+      },
     },
     output: {
       schema: {
@@ -195,8 +201,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     timeoutMs,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      const { bundleId } = args as { bundleId: string }
-      const obs = await engine.observe(bundleId, { activate: true, signal: exec.signal })
+      const { bundleId, crop } = args as { bundleId: string; crop?: number[] }
+      const validCrop =
+        Array.isArray(crop) && crop.length === 4
+          ? ([crop[0], crop[1], crop[2], crop[3]] as const)
+          : undefined
+      const obs = await engine.observe(bundleId, {
+        activate: !validCrop,
+        fast: Boolean(validCrop),
+        ...(validCrop ? { crop: validCrop } : {}),
+        signal: exec.signal,
+      })
       const shot = await saveJpegAttachment(obs)
       return {
         revision: obs.revision,
@@ -210,14 +225,14 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.tools.register(defineTool({
     name: 'screendive_act',
-    description: 'Execute a short batch of 1 to 6 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app. Coordinates x,y use normalized 0..1000 values across the captured window, OR omit x,y and provide `target` / `fromTarget`+`toTarget` descriptions for high-precision batch VLM grounding. Automatically returns the post-action screenshot and frameDiff.',
+    description: 'Execute a fast batch of 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app. Always batch 3–8 visible steps together to minimize round-trips. NEVER append redundant `wait` after click/drag/key/type (auto-settled); only use `wait` for multi-second export/render progress. `type` natively enters ASCII via direct keystrokes and Chinese/UTF-8 via instant clipboard paste without needing bash/pbcopy. Coordinates x,y use normalized 0..1000 values across the captured window, OR pass `target` / `fromTarget`+`toTarget` for high-precision batch VLM grounding.',
     parameters: {
       bundleId: { type: 'string', required: true, description: 'Target macOS application bundleId.' },
       expectedRevision: { type: 'number', description: 'Optional revision from latest observation to discard stale batches.' },
       actions: {
         type: 'array',
         required: true,
-        description: '1 to 6 ordered actions executed sequentially in one batch.',
+        description: '1 to 8 ordered actions executed sequentially in one batch.',
         items: {
           type: 'object',
           additionalProperties: true,

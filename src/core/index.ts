@@ -41,6 +41,7 @@ export interface WindowObservation {
   readonly axHints: readonly string[]
   readonly menuShortcuts: readonly string[]
   readonly jpegBase64: string
+  readonly crop?: readonly [number, number, number, number]
   readonly warning?: string
 }
 
@@ -170,10 +171,19 @@ export class ScreendiveEngine {
 
   async observe(
     bundleId: string,
-    options: { activate?: boolean; hud?: string; signal?: AbortSignal } = {},
+    options: {
+      activate?: boolean
+      fast?: boolean
+      grid?: boolean
+      crop?: readonly [number, number, number, number]
+      hud?: string
+      signal?: AbortSignal
+    } = {},
   ): Promise<WindowObservation> {
     this.access.assertAllowed(bundleId)
-    await this.driver.request({ cmd: 'reset_abort' }, options.signal)
+    if (!options.fast) {
+      await this.driver.request({ cmd: 'reset_abort' }, options.signal)
+    }
 
     if (options.activate !== false) {
       const actRes = await this.driver.request(
@@ -181,6 +191,7 @@ export class ScreendiveEngine {
           cmd: 'activate',
           bundleId,
           launch: true,
+          ...(options.fast ? { fast: true } : {}),
           hud: options.hud ?? `🟢 Screendive 观察窗口 (${bundleId})... [动鼠让权 · 双击Esc急停]`,
         },
         options.signal,
@@ -190,11 +201,17 @@ export class ScreendiveEngine {
       }
     }
 
+    const prevObs = this.lastCaptureByBundle.get(bundleId)
+    const isCropped = Boolean(options.crop && options.crop.length === 4)
+    const includeAX = (!options.fast && !isCropped) || !prevObs
     const cap = await this.driver.request(
       {
         cmd: 'capture',
         bundleId,
         maxDimension: this.maxDimension,
+        includeAX,
+        grid: options.grid !== false,
+        ...(isCropped ? { crop: options.crop } : {}),
         ...(options.hud ? { hud: options.hud } : {}),
       },
       options.signal,
@@ -213,11 +230,18 @@ export class ScreendiveEngine {
       imageSize: [imgSizeArr[0], imgSizeArr[1]],
       bytes: Number(cap.bytes),
       frameDiff: Number(cap.frameDiff),
-      axHints: (cap.axHints as string[] | undefined) ?? [],
-      menuShortcuts: (cap.menuShortcuts as string[] | undefined) ?? [],
+      axHints: includeAX
+        ? ((cap.axHints as string[] | undefined) ?? [])
+        : (prevObs?.axHints ?? []),
+      menuShortcuts: includeAX
+        ? ((cap.menuShortcuts as string[] | undefined) ?? [])
+        : (prevObs?.menuShortcuts ?? []),
       jpegBase64: String(cap.jpegBase64),
+      ...(isCropped && options.crop ? { crop: options.crop } : {}),
     }
-    this.lastCaptureByBundle.set(bundleId, obs)
+    if (!isCropped) {
+      this.lastCaptureByBundle.set(bundleId, obs)
+    }
     return obs
   }
 
@@ -233,8 +257,8 @@ export class ScreendiveEngine {
     options: { expectedRevision?: number; signal?: AbortSignal } = {},
   ): Promise<ActBatchResult> {
     this.access.assertAllowed(bundleId)
-    if (actions.length === 0 || actions.length > 6) {
-      throw new Error(`Screendive action batch must contain 1 to 6 actions (received ${actions.length}).`)
+    if (actions.length === 0 || actions.length > 8) {
+      throw new Error(`Screendive action batch must contain 1 to 8 actions (received ${actions.length}).`)
     }
     if (options.expectedRevision !== undefined && options.expectedRevision !== this.revision) {
       throw new Error(
@@ -250,16 +274,17 @@ export class ScreendiveEngine {
         (a.type === 'scroll' && Boolean(a.target)),
     )
 
-    // Ensure we have a fresh window region (and fresh screenshot whenever semantic grounding is used)
+    // Ensure we have a fresh window region (and fresh UN-GRIDDED screenshot whenever semantic grounding is used)
     let baseObs = this.lastCaptureByBundle.get(bundleId)
     if (!baseObs || needsGrounding) {
       baseObs = await this.observe(bundleId, {
         activate: true,
+        grid: !needsGrounding,
         hud: `🟢 Screendive 视觉定位中 (${bundleId})... [动鼠让权 · 双击Esc急停]`,
         signal: options.signal,
       })
     } else {
-      await this.driver.request({ cmd: 'activate', bundleId, launch: true }, options.signal)
+      await this.driver.request({ cmd: 'activate', bundleId, launch: true, fast: true }, options.signal)
     }
 
     // Collect all semantic targets in batch order for a single VLM round-trip
@@ -342,7 +367,8 @@ export class ScreendiveEngine {
           summary: `click(${pt.x},${pt.y}${act.target ? ` "${act.target}"` : ''})`,
           resolvedNorm: [pt],
         })
-        await sleep(280)
+        const nextIsWait = actions[i + 1]?.type === 'wait'
+        if (!nextIsWait) await sleep(i === actions.length - 1 ? 95 : 130)
       } else if (act.type === 'drag') {
         let pFrom: NormalizedPoint
         let pTo: NormalizedPoint
@@ -354,6 +380,16 @@ export class ScreendiveEngine {
         else if (act.x2 !== undefined && act.y2 !== undefined) pTo = { x: act.x2, y: act.y2 }
         else throw new Error('drag action requires "toTarget" or ("x2", "y2").')
 
+        const dragLoop = this.loopBreaker.checkAndRecord(bundleId, baseObs.frameDiff, {
+          kind: 'drag',
+          x: pFrom.x,
+          y: pFrom.y,
+        })
+        if (dragLoop.warning) warnings.push(dragLoop.warning)
+        if (dragLoop.blocked) {
+          throw new Error(dragLoop.warning!)
+        }
+
         const allNorm: NormalizedPoint[] = [
           pFrom,
           ...(act.waypoints ?? []).map(([wx, wy]) => ({ x: wx, y: wy })),
@@ -364,20 +400,20 @@ export class ScreendiveEngine {
           {
             cmd: 'drag',
             points: screenPoints,
-            durationMs: act.durationMs ?? 540,
+            durationMs: act.durationMs ?? 420,
             hud: stepHud,
           },
           options.signal,
         )
         this.assertDriverOk(res)
-        this.loopBreaker.reset(bundleId)
         executed.push({
           index: i,
           type: 'drag',
           summary: `drag((${pFrom.x},${pFrom.y})->(${pTo.x},${pTo.y}))`,
           resolvedNorm: [pFrom, pTo],
         })
-        await sleep(420)
+        const nextIsWait = actions[i + 1]?.type === 'wait'
+        if (!nextIsWait) await sleep(i === actions.length - 1 ? 160 : 220)
       } else if (act.type === 'scroll') {
         let screenXY: [number, number] | undefined
         let resolved: NormalizedPoint[] | undefined
@@ -406,7 +442,8 @@ export class ScreendiveEngine {
           summary: `scroll(dx=${act.dx ?? 0},dy=${act.dy})`,
           ...(resolved ? { resolvedNorm: resolved } : {}),
         })
-        await sleep(220)
+        const nextIsWait = actions[i + 1]?.type === 'wait'
+        if (!nextIsWait) await sleep(90)
       } else if (act.type === 'key') {
         const res = await this.driver.request(
           {
@@ -423,7 +460,8 @@ export class ScreendiveEngine {
         this.loopBreaker.reset(bundleId)
         const combo = [...(act.mods ?? []), act.key].join('+')
         executed.push({ index: i, type: 'key', summary: `key(${combo})` })
-        await sleep(320)
+        const nextIsWait = actions[i + 1]?.type === 'wait'
+        if (!nextIsWait) await sleep(i === actions.length - 1 ? 110 : 140)
       } else if (act.type === 'type') {
         const res = await this.driver.request(
           {
@@ -436,7 +474,8 @@ export class ScreendiveEngine {
         this.assertDriverOk(res)
         this.loopBreaker.reset(bundleId)
         executed.push({ index: i, type: 'type', summary: `type(${JSON.stringify(act.text)})` })
-        await sleep(200)
+        const nextIsWait = actions[i + 1]?.type === 'wait'
+        if (!nextIsWait) await sleep(85)
       } else if (act.type === 'wait') {
         const ms = Math.max(50, Math.min(10_000, Math.round(act.ms)))
         await this.driver.request({ cmd: 'status', text: stepHud }, options.signal)
@@ -448,13 +487,15 @@ export class ScreendiveEngine {
     const executionMs = Math.round(performance.now() - tExec0)
     const afterRaw = await this.observe(bundleId, {
       activate: false,
+      fast: true,
       hud: `🟢 Screendive 步骤已完成 (${bundleId})`,
       signal: options.signal,
     })
 
-    if (afterRaw.frameDiff >= 0 && afterRaw.frameDiff < 0.85) {
+    const hasTextOrKey = actions.some((a) => a.type === 'type' || a.type === 'key')
+    if (!hasTextOrKey && afterRaw.frameDiff >= 0 && afterRaw.frameDiff < 0.08) {
       warnings.push(
-        `Post-action frameDiff is very low (${afterRaw.frameDiff}): UI hardly changed. Check whether a modal or focus issue prevented the action before repeating.`,
+        `Post-action frameDiff is near zero (${afterRaw.frameDiff}): UI did not visibly change. Read the cyan 0..1000 coordinate ruler closely or call screendive_observe with crop:[x1,y1,x2,y2] to inspect the target before retrying.`,
       )
     }
 
