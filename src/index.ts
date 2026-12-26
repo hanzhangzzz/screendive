@@ -32,14 +32,11 @@ export const Config: z<Config> = z.object({
 })
 
 const SYSTEM_GUIDANCE = [
-  'For ANY native macOS desktop GUI task (especially custom-rendered apps like Jianying/CapCut `com.lemon.lvpro`, Excel, Blender), ALWAYS use `screendive_*` tools directly — NEVER call `cua_run_code` (it hangs 60s+ and times out on custom-rendered apps), `computer-use` skill, `bash`, `screencapture`, `sips`, `cliclick`, `osascript`, `pbcopy`, or `read_image`. If a click misses, simply re-read the cyan 0..1000 ruler and retry via `screendive_act`.',
-  '1) TURN BUDGET DISCIPLINE (TARGET <= 28–32 TOTAL TURNS, EVERY TURN MUST ADVANCE STATE): Call `screendive_observe` AT MOST ONCE at the very start of the task. After that, EVERY `screendive_act` already returns a sharp 1440px screenshot with a cyan `0..1000` coordinate ruler (major lines every 100, dashed midlines every 50) — NEVER waste a turn calling `screendive_observe` again just to inspect!',
-  '2) USE COMPOUND ACTIONS + BATCHING (2–8 actions per `screendive_act` call):',
-  '   - `key` supports optional `x, y` to click-and-press in ONE action! Example: split at 1/3, split at 2/3, and delete middle clip in ONE SINGLE TURN: `[{"type":"key","x":290,"y":600,"key":"b","mods":["cmd"]},{"type":"key","x":430,"y":600,"key":"b","mods":["cmd"]},{"type":"key","x":360,"y":780,"key":"backspace"}]`!',
-  '   - `type` supports optional `x, y, count, selectAll: true, submit: true` to focus + Cmd+A + type ASCII/Chinese + press Return in ONE action! Example: set volume + fades in ONE turn, or fill export filename + click Export in ONE turn!',
-  '   - `scroll` auto-pulses large distances: a single `{"type":"scroll","x":850,"y":350,"dy":-1200}` scrolls the full panel immediately — do NOT spend 4 turns doing tiny scrolls.',
-  '3) SATISFICE & MOVE ON (NO MICRO-POLISHING): As soon as a step meets the user requirement (e.g. title text is entered, warm gold/yellow, and placed in the upper blur area), move IMMEDIATELY to the next step! Do NOT spend 15 turns fine-tuning font size/bold/stroke/exact pixel centering, and once the app shows "导出成功", stop immediately and report — do NOT open Finder or QuickLook to double-check.',
-  '4) NEVER append redundant `wait` after click/drag/scroll/key/type (auto-settled); only use `wait` while an actual export progress bar is rendering. Stop immediately on Double-Esc.',
+  'For native macOS desktop GUI tasks, use the `screendive_*` tools directly.',
+  '1) Every screenshot from `screendive_observe` and `screendive_act` includes a normalized `0..1000` cyan coordinate ruler (major lines every 100, dashed midlines every 50). Use `screendive_observe` to inspect a window initially (or with optional `crop: [x1, y1, x2, y2]` if a small control is hard to read).',
+  '2) `screendive_act` executes 1–8 sequential actions (`click`, `drag`, `scroll`, `key`, `type`, `wait`) in one call and automatically returns the updated window screenshot. Batch clearly visible deterministic steps together when appropriate.',
+  '3) Compound conveniences: `key` accepts optional `x, y` (click before pressing); `type` accepts optional `x, y, count, selectAll, submit` and natively enters ASCII via keystrokes and non-ASCII/CJK via clipboard paste. `scroll` accepts either wheel lines (`|dy| <= 30`) or pixel deltas (`|dy| > 30`).',
+  '4) Stop immediately if the user triggers Double-Esc emergency stop.',
 ].join(' ')
 
 interface SavedShotRef {
@@ -164,9 +161,14 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.tools.register(defineTool({
     name: 'screendive_observe',
-    description: 'One-time initial activation and 1440px window capture with cyan 0..1000 coordinate ruler grid. Call ONCE at task start; do NOT call repeatedly between actions because every `screendive_act` already returns the updated screenshot.',
+    description: 'Activate and capture a high-resolution (1440px) live window screenshot of a macOS application by bundleId with a built-in cyan 0..1000 coordinate ruler grid. Optionally pass `crop: [x1, y1, x2, y2]` (normalized 0..1000) for a 2x magnified close-up with original-window coordinates.',
     parameters: {
-      bundleId: { type: 'string', required: true, description: 'Target macOS bundle identifier, e.g. com.lemon.lvpro or com.microsoft.Excel.' },
+      bundleId: { type: 'string', required: true, description: 'Target macOS bundle identifier, e.g. com.apple.finder or com.microsoft.Excel.' },
+      crop: {
+        type: 'array',
+        description: 'Optional [x1, y1, x2, y2] normalized 0..1000 sub-region for a 2x magnified close-up with original-window coordinates.',
+        items: { type: 'number' },
+      },
     },
     output: {
       schema: {
@@ -198,9 +200,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     timeoutMs,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      const { bundleId } = args as { bundleId: string }
+      const { bundleId, crop } = args as { bundleId: string; crop?: number[] }
+      const validCrop =
+        Array.isArray(crop) && crop.length === 4
+          ? ([crop[0], crop[1], crop[2], crop[3]] as const)
+          : undefined
       const obs = await engine.observe(bundleId, {
-        activate: true,
+        activate: !validCrop,
+        fast: Boolean(validCrop),
+        ...(validCrop ? { crop: validCrop } : {}),
         signal: exec.signal,
       })
       const shot = await saveJpegAttachment(obs)
@@ -216,7 +224,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.tools.register(defineTool({
     name: 'screendive_act',
-    description: 'Execute a fast batch of 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app and return the updated 1440px cyan-grid screenshot. Target <= 30 total turns: batch 2–8 visible steps together, use compound `key` (optional x,y to click before pressing) and compound `type` (optional x,y,count,selectAll,submit to focus+Cmd+A+type+Return in 1 action), and NEVER append redundant `wait` after normal actions.',
+    description: 'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app and return the updated 1440px cyan-grid screenshot. Supports compound `key` (optional x,y to click before pressing) and compound `type` (optional x,y,count,selectAll,submit).',
     parameters: {
       bundleId: { type: 'string', required: true, description: 'Target macOS application bundleId.' },
       expectedRevision: { type: 'number', description: 'Optional revision from latest observation to discard stale batches.' },
@@ -299,11 +307,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           summary: string
           shot?: SavedShotRef
         }
-        const paceHint =
-          v.actionTurn >= 20
-            ? ' | PACE: near 30-turn target — batch remaining steps & export now, no micro-polishing!'
-            : ' | budget target <= 30 turns (batch 2-6 visible steps per call)'
-        const header = `turn #${v.actionTurn} executed [${v.executed.join(' -> ')}] (exec=${v.executionMs}ms, grounding=${v.groundingLatencyMs}ms)${paceHint}\n${v.summary}`
+        const header = `turn #${v.actionTurn} executed [${v.executed.join(' -> ')}] (exec=${v.executionMs}ms, grounding=${v.groundingLatencyMs}ms)\n${v.summary}`
         return renderWithScreenshot(v.shot, header)
       },
     },

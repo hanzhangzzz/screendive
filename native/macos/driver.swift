@@ -446,12 +446,17 @@ func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
   }
   let src = CGEventSource(stateID: .hidSystemState)
   // QtQuick / Metal scroll views heavily damp synthetic .pixel scroll events without trackpad phase.
-  // Convert pixel deltas to crisp native hardware wheel .line pulses (~1 line per 35px, min 2 lines)
-  // so a single scroll(dy:-1000) scrolls a full inspector panel in 1 call!
-  let toLines: (Int) -> Int = { px in
-    if px == 0 { return 0 }
-    let mag = max(2, min(48, Int((Double(abs(px)) / 32.0).rounded())))
-    return px > 0 ? mag : -mag
+  // Use native hardware wheel .line pulses: small values (<= 30) are treated directly as wheel lines,
+  // while larger values (> 30) are converted from pixel deltas (~1 line per 32px).
+  let toLines: (Int) -> Int = { val in
+    if val == 0 { return 0 }
+    let mag: Int
+    if abs(val) <= 30 {
+      mag = abs(val)
+    } else {
+      mag = max(2, min(48, Int((Double(abs(val)) / 32.0).rounded())))
+    }
+    return val > 0 ? mag : -mag
   }
   let totalLineX = toLines(Int(dx))
   let totalLineY = toLines(Int(dy))

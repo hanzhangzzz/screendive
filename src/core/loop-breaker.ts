@@ -15,6 +15,8 @@ export class LoopBreaker {
   /**
    * Evaluate whether the upcoming coordinate action (`click` or `drag`) repeats
    * previous no-op attempts on an unchanged/barely-changed frame.
+   * Requires 2 consecutive near-zero changes at the same spot before blocking
+   * so legitimate retries (e.g. after dismissing a transient popup) are never falsely blocked.
    */
   checkAndRecord(
     bundleId: string,
@@ -23,8 +25,6 @@ export class LoopBreaker {
   ): { blocked: boolean; warning?: string } {
     const prev = this.lastByBundle.get(bundleId)
     const isDrag = nextAction.kind === 'drag'
-    // Small inspector controls (buttons, checkboxes, numeric fields, sliders) naturally produce
-    // frameDiff in 0.08..0.80 when they succeed. Only treat near-zero (< 0.06) as truly unchanged.
     const diffThreshold = isDrag ? 0.08 : 0.06
     const frameUnchanged = frameDiff >= 0 && frameDiff < diffThreshold
 
@@ -40,17 +40,17 @@ export class LoopBreaker {
         if (dist <= radius) {
           const count = prev.unchangedCount + 1
           this.lastByBundle.set(bundleId, { sig: nextAction, unchangedCount: count })
-          if (!isDrag || count >= 2) {
+          if (count >= 2) {
             return {
               blocked: true,
               warning: isDrag
-                ? `Frame-Diff Loop Breaker blocked repeated tiny drag near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) after ${count} near-zero changes (frameDiff=${frameDiff}). STOP dragging this slider/knob: click directly along the track or double-click the numeric input box and type the value.`
-                : `Frame-Diff Loop Breaker blocked repeated ${nextAction.kind} near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}): previous action produced near-zero screen change (frameDiff=${frameDiff}). Re-read the cyan 0..1000 grid coordinates carefully before retrying.`,
+                ? `Frame-Diff Loop Breaker blocked repeated drag near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) after ${count} near-zero changes (frameDiff=${frameDiff}). Try clicking the target directly, editing a numeric field, or using a different coordinate.`
+                : `Frame-Diff Loop Breaker blocked repeated click near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) after ${count} near-zero changes (frameDiff=${frameDiff}). Re-check the coordinate ruler or try an alternative interaction.`,
             }
           }
           return {
             blocked: false,
-            warning: `Repeated drag near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) caused near-zero change (frameDiff=${frameDiff}). Next time, click directly on the slider track or double-click the numeric box and type the value instead of dragging.`,
+            warning: `Previous ${nextAction.kind} near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) caused near-zero change (frameDiff=${frameDiff}). Verify coordinates carefully before repeating.`,
           }
         }
       }

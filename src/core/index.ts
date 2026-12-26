@@ -255,6 +255,11 @@ export class ScreendiveEngine {
     }
     if (!isCropped) {
       this.lastCaptureByBundle.set(bundleId, obs)
+      // Explicit observe() resets loop breaker so a standalone screenshot inspection never
+      // poisons the next genuine coordinate action with frameDiff=0.
+      if (!options.fast) {
+        this.loopBreaker.reset(bundleId)
+      }
     }
     return obs
   }
@@ -535,13 +540,10 @@ export class ScreendiveEngine {
         const nextIsWait = actions[i + 1]?.type === 'wait'
         if (!nextIsWait) await sleep(85)
       } else if (act.type === 'wait') {
-        const hasOtherActions = actions.some((a) => a.type !== 'wait')
-        const rawMs = Math.max(50, Math.min(10_000, Math.round(act.ms)))
-        // Compress redundant short trailing waits (<= 1200ms) inside mixed action batches so models
-        // that reflexively append wait(700ms) after every click do not burn 25+ seconds idle.
-        const ms = hasOtherActions && rawMs <= 1200 ? Math.min(rawMs, 140) : rawMs
+        const ms = Math.max(50, Math.min(10_000, Math.round(act.ms)))
         await this.driver.request({ cmd: 'status', text: stepHud }, options.signal)
         await sleep(ms)
+        this.loopBreaker.reset(bundleId)
         executed.push({ index: i, type: 'wait', summary: `wait(${ms}ms)` })
       }
     }
