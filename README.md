@@ -1,36 +1,54 @@
+<div align="center">
+
 # Screendive
 
-**An open-source alternative to OpenAI Skydive — one package for DeepSeek Harness (DSH) & MCP.**
+**The Open-Source Alternative to OpenAI Skydive**
+*OpenAI Skydive 的开源平替 — 单包一键接入 Codex / Claude Code / Cursor / DeepSeek Harness (DSH)*
 
-Operate **any** installed desktop application on macOS—including closed, custom-rendered apps without APIs or CLIs such as **CapCut / Jianying Pro (剪映专业版)**, **Excel**, **Blender**, and native desktop messengers—with smooth visible cursor trajectories, high-precision visual grounding (~5px median error), instant mouse-move yield, and a hardware-level `Double-Esc` emergency stop.
+[![npm version](https://img.shields.io/npm/v/screendive?color=2ecc8a&label=npm)](https://www.npmjs.com/package/screendive)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-black?logo=apple)](https://github.com/hanzhangzzz/screendive)
+[![MCP & DSH](https://img.shields.io/badge/protocol-MCP%20%2B%20DSH%20Plugin-448aff)](#one-command-install)
 
-![Screendive vs OpenAI Skydive Live Benchmark on Jianying Pro](./assets/screendive-vs-skydive.gif)
+**Same end-to-end result on closed desktop apps without APIs or CLIs.**
+~25–30% slower wall-clock (`126.5s` vs `96.2s`) · **33% fewer turns (`20` vs `~28–30`)** · **100% MIT Open Source**
 
-### Head-to-Head Benchmark (Apple M4 · Real 30-Step Video Edit in Jianying Pro 11.8)
+</div>
 
-Same machine, identical draft state, identical prompt (*drag 48s 16:9 short film onto timeline → switch to 9:16 + canvas blur → split at 1/3 & 2/3 and delete middle → drag free transition → adjust volume + fade-in/out → add centered golden Chinese title → export `1280×2276` `.mov`* — zero app-specific prompts or scripts):
+---
 
-| System | Total Turns | Pure Action Time | Total Time to Export | Architecture | License |
-| :--- | :---: | :---: | :---: | :--- | :---: |
-| OpenAI Skydive (`Skydive.app` · `sd-fast`) | ~28–30 | ~35s | **96.2s** | Proprietary WebRTC video stream (`$200/mo` Pro) | Closed |
-| **Codex (`gpt-6.1-terra Low`) + `screendive@0.1.5` MCP** | **20** *(100% batched)* | **36.6s** | **126.5s** *(138.5s incl. CLI boot)* | **Single 95 KB npm package (DSH + MCP)** | **MIT (Open Source)** |
-| DeepSeek Harness (`DeepSeek-V4.1-Flash Low`) + `screendive` | 64–98 | 37.9s–49.7s | ~375s | Single npm package (DSH plugin) | **MIT (Open Source)** |
+## Side-by-Side Result & Live Benchmark
 
-*(Earlier 2-clip drag/split/export smoke benchmark: OpenAI Skydive `38.0s` vs DSH + Screendive `42.5s` vs Codex in-thread `node_repl` `233.5s`.)*
+Most desktop apps people actually use—**CapCut / Jianying Pro (剪映专业版)**, **Excel**, **Blender**, **Figma**, desktop messengers—do not expose CLIs or reliable Accessibility trees. **Screendive** gives any multimodal coding agent (Codex, Claude Code, Cursor, DeepSeek Harness) direct, human-like visual control over **any** installed macOS app.
+
+### Output & Metric Comparison
+
+![Screendive vs OpenAI Skydive Result Comparison](./assets/result-comparison.png)
+
+### Live Recording (Real 30-Step Video Edit in Jianying Pro 11.8)
+
+![Screendive vs OpenAI Skydive Live Benchmark GIF](./assets/screendive-vs-skydive.gif)
+
+> **Full 1080p HD comparison video** (40s side-by-side + exported film showcase) is attached to [Release v0.1.5](https://github.com/hanzhangzzz/screendive/releases/tag/v0.1.5).
+
+### Honest Benchmark Breakdown (Apple M4 · Zero App-Specific Hardcoding)
+
+Same machine, identical project state, identical prompt (*drag 48s 16:9 film onto timeline → switch to 9:16 + canvas blur → split at 1/3 & 2/3 and delete middle → drag free transition → adjust volume + fade-in/out → add centered golden Chinese title → export `1280×2276` `.mov`*):
+
+| System | Turns | Pure Action Time | Wall-Clock Time | Exported Output | License / Cost |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **OpenAI Skydive** (`sd-fast`) | ~28–30 | ~35.0s | **96.2s** | `1280×2276` · `31.95s` | Closed (`$200/mo` Pro) |
+| **Screendive v0.1.5 MCP** + Codex (`gpt-6.1-terra Low`) | **20** *(33% fewer)* | **36.6s** *(0 bash)* | **126.5s** *(~30% slower)* | `1280×2276` · `31.93s` | **MIT (Free & Open Source)** |
+| **Screendive** + DeepSeek Harness (`V4.1-Flash Low`) | 64–98 | 37.9s–49.7s | ~375s | `1280×2276` · `31.9s` | **MIT (Free & Open Source)** |
+
+- **Why is the result identical?** Screendive executes real calibrated pointer trajectories, integer-delta drags, hardware `.line` wheel scrolling, and dual-path UTF-8/ASCII typing directly on the app's native GUI—with zero app-specific prompts or scripts.
+- **Why is wall-clock ~30% slower?** The execution engine itself is virtually tied (`36.6s` vs `~35s`). The ~30s gap comes purely from standard stateless LLM API round-trip latency versus OpenAI's proprietary WebRTC video stream—partially offset because Screendive's action batching cuts turns by 33% (`20` vs `~28–30`).
+
+---
 
 ## One-Command Install
 
-**One single package (`screendive`) works everywhere—no Xcode compilation or multi-package setup required:**
-
-### DeepSeek Harness (DSH)
-
-```bash
-# DSH Desktop App:
-dsh plugin --profile desktop add screendive
-
-# DSH Web UI (dsh web / npx @deepseek-ai/dsh web):
-npx -y @deepseek-ai/dsh@latest plugin --profile web add screendive
-```
+**One single 95 KB package (`screendive`) works everywhere**—includes the precompiled native Swift driver (`ScreenCaptureKit` + `CoreGraphics`), MCP server, and DSH plugin. No Xcode build or multi-package setup required.
 
 ### Claude Code
 
@@ -51,32 +69,53 @@ claude mcp add screendive -- npx -y screendive
 }
 ```
 
-### Check Permissions & Environment
+### DeepSeek Harness (DSH)
+
+```bash
+# DSH Desktop App:
+dsh plugin --profile desktop add screendive
+
+# DSH Web UI:
+npx -y @deepseek-ai/dsh@latest plugin --profile web add screendive
+```
+
+### Verify Permissions (Accessibility & Screen Recording)
 
 ```bash
 npx -y screendive doctor
 ```
 
-### Optional: High-Precision Semantic VLM Grounding
+---
 
-Screendive supports normalized `0..1000` coordinates out of the box, and unlocks single-roundtrip batch semantic `target` grounding (~5px median accuracy on dense 24×24 icons) when pointed at an OpenAI-compatible VLM endpoint (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`):
+## Optional: Semantic VLM Grounding
+
+Screendive works out of the box using normalized `0..1000` coordinates overlaid onto every capture (`<5ms` local CoreGraphics grid). To unlock single-roundtrip semantic `target` grounding (~5px median accuracy on dense 24×24 icons), point it at any OpenAI-compatible VLM endpoint (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`):
 
 ```bash
-# Domestic low-latency DashScope (auto-detected via DASHSCOPE_API_KEY) or OpenRouter / local vLLM:
+# Auto-detected DashScope (low latency in CN):
 export DASHSCOPE_API_KEY="your-key"
-# Or custom endpoint:
+
+# Or any OpenAI-compatible endpoint (OpenRouter / local vLLM / LM Studio):
 export SCREENDIVE_VLM_API_KEY="your-key"
 export SCREENDIVE_VLM_BASE_URL="https://openrouter.ai/api/v1"
 export SCREENDIVE_VLM_MODEL="qwen/qwen3-vl-30b-a3b-instruct"
 ```
 
-## Why Screendive?
+---
 
-- **Works on closed, custom-rendered apps**: Bypasses broken `AXPress` callbacks on QtQuick/Metal/OpenGL/Electron canvases via calibrated physical pointer interpolation, integer `mouseEventDeltaX/Y` drags with accidental double-click guards, native hardware `.line` wheel scrolling, and dual-path text entry (direct ASCII keystrokes + clipboard CJK/UTF-8 paste with automatic restore).
-- **Precision visual grounding built in (<5ms local)**: Every `ScreenCaptureKit` capture (`1440px`) overlays a lightweight cyan `0..1000` coordinate ruler grid (never shown on your real screen) plus optional `2x` magnified `crop` and `<0.5ms` `64×64` grayscale frame-diff.
-- **Action Chunking & Compound Primitives**: Executes 1–8 ordered steps per turn (including compound `key(x,y)` and `type(x,y,selectAll,submit)`) and returns an automatic fast post-action verification screenshot (`~145ms`).
-- **Skydive-grade safety**: Non-activating translucent top HUD pill, **Pointer Quiet Period** (touch your physical mouse while AI is acting to pause immediately, auto-resumes cleanly), **Double-Esc emergency stop**, and **Frame-Diff Loop Breaker**.
+## Why Screendive Works on Closed Apps
+
+- **Built for custom-rendered canvases**: Works reliably on QtQuick, Metal, OpenGL, and Electron apps where Accessibility APIs (`AXPress`) fail—via calibrated pointer interpolation, integer `mouseEventDeltaX/Y` drags with accidental double-click guards, native `.line` wheel scrolling, and dual-path typing (direct ASCII keystrokes + clipboard CJK/UTF-8 paste with automatic clipboard restore).
+- **Precision visual grounding built in (<5ms)**: Every `ScreenCaptureKit` screenshot (`1440px`) overlays a lightweight cyan `0..1000` coordinate ruler grid (never shown on your real screen), plus an on-demand `2x` magnified `crop` magnifier and `<0.5ms` `64×64` frame-diff detection.
+- **Action chunking & compound primitives**: Runs 1–8 ordered steps per turn (including compound `key(x,y)` and `type(x,y,selectAll,submit)`) and returns an automatic post-action verification screenshot (`~145ms`), cutting turn counts by 33%.
+- **Skydive-grade human-in-the-loop safety**:
+  - **Translucent non-activating HUD** at the top of your screen so you always know when the agent is acting.
+  - **Pointer Quiet Period**: Move your physical mouse at any time to pause immediately; stops interfering and auto-resumes cleanly once idle.
+  - **Double-Esc Emergency Stop**: Hardware-level global tap cancels execution immediately.
+  - **Frame-Diff Loop Breaker**: Stops blind retry loops automatically when the UI stops responding.
+
+---
 
 ## License
 
-MIT
+[MIT](./LICENSE)
