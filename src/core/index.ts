@@ -85,6 +85,9 @@ export type ScreendiveAction =
       readonly type: 'key'
       readonly key: string
       readonly mods?: readonly string[]
+      /** Optional normalized 0..1000 click point to focus before pressing the key (compound click+key). */
+      readonly x?: number
+      readonly y?: number
       /** Send directly to target PID without requiring foreground focus (for supported shortcuts). */
       readonly background?: boolean
       readonly note?: string
@@ -92,6 +95,14 @@ export type ScreendiveAction =
   | {
       readonly type: 'type'
       readonly text: string
+      /** Optional normalized 0..1000 input box coordinate to click (or double-click) before typing. */
+      readonly x?: number
+      readonly y?: number
+      readonly count?: number
+      /** When true, automatically presses Cmd+A before typing to replace existing text. */
+      readonly selectAll?: boolean
+      /** When true, automatically presses Return after typing to commit the value. */
+      readonly submit?: boolean
       readonly note?: string
     }
   | {
@@ -109,6 +120,7 @@ export interface ExecutedActionRecord {
 
 export interface ActBatchResult {
   readonly revision: number
+  readonly actionTurn: number
   readonly executed: readonly ExecutedActionRecord[]
   readonly groundingLatencyMs: number
   readonly groundingModel?: string
@@ -130,12 +142,13 @@ export class ScreendiveEngine {
   private readonly maxDimension: number
   private readonly vlmConfig: VlmConfig
   private revision = 1
+  private actionTurnCount = 0
   private lastCaptureByBundle = new Map<string, WindowObservation>()
 
   constructor(config: ScreendiveConfig = {}) {
     this.driver = new MacOSDriver(config.binaryPath)
     this.access = new AccessPolicy(config.access)
-    this.maxDimension = config.maxDimension ?? 1344
+    this.maxDimension = config.maxDimension ?? 1440
     this.vlmConfig = config.vlm ?? {}
   }
 
@@ -161,6 +174,7 @@ export class ScreendiveEngine {
   /** Immediately bump revision, clear abort latch if requested later, and hide/mark stopped. */
   async stop(reason = 'Stopped by user/agent'): Promise<{ revision: number }> {
     this.revision += 1
+    this.actionTurnCount = 0
     this.loopBreaker.reset()
     await this.driver.request({
       cmd: 'status',
@@ -445,6 +459,15 @@ export class ScreendiveEngine {
         const nextIsWait = actions[i + 1]?.type === 'wait'
         if (!nextIsWait) await sleep(90)
       } else if (act.type === 'key') {
+        if (act.x !== undefined && act.y !== undefined) {
+          const [sx, sy] = normToScreen(act.x, act.y)
+          const clkRes = await this.driver.request(
+            { cmd: 'click', x: sx, y: sy, button: 'left', count: 1, mods: [], hud: stepHud },
+            options.signal,
+          )
+          this.assertDriverOk(clkRes)
+          await sleep(80)
+        }
         const res = await this.driver.request(
           {
             cmd: 'key',
@@ -459,10 +482,33 @@ export class ScreendiveEngine {
         this.assertDriverOk(res)
         this.loopBreaker.reset(bundleId)
         const combo = [...(act.mods ?? []), act.key].join('+')
-        executed.push({ index: i, type: 'key', summary: `key(${combo})` })
+        executed.push({
+          index: i,
+          type: 'key',
+          summary: act.x !== undefined && act.y !== undefined
+            ? `click(${act.x},${act.y})+key(${combo})`
+            : `key(${combo})`,
+        })
         const nextIsWait = actions[i + 1]?.type === 'wait'
         if (!nextIsWait) await sleep(i === actions.length - 1 ? 110 : 140)
       } else if (act.type === 'type') {
+        if (act.x !== undefined && act.y !== undefined) {
+          const [sx, sy] = normToScreen(act.x, act.y)
+          const clkRes = await this.driver.request(
+            { cmd: 'click', x: sx, y: sy, button: 'left', count: act.count ?? 1, mods: [], hud: stepHud },
+            options.signal,
+          )
+          this.assertDriverOk(clkRes)
+          await sleep(85)
+        }
+        if (act.selectAll) {
+          const selRes = await this.driver.request(
+            { cmd: 'key', key: 'a', mods: ['cmd'], bundleId, background: false, hud: stepHud },
+            options.signal,
+          )
+          this.assertDriverOk(selRes)
+          await sleep(60)
+        }
         const res = await this.driver.request(
           {
             cmd: 'type',
@@ -472,12 +518,28 @@ export class ScreendiveEngine {
           options.signal,
         )
         this.assertDriverOk(res)
+        if (act.submit) {
+          await sleep(70)
+          const subRes = await this.driver.request(
+            { cmd: 'key', key: 'return', mods: [], bundleId, background: false, hud: stepHud },
+            options.signal,
+          )
+          this.assertDriverOk(subRes)
+        }
         this.loopBreaker.reset(bundleId)
-        executed.push({ index: i, type: 'type', summary: `type(${JSON.stringify(act.text)})` })
+        executed.push({
+          index: i,
+          type: 'type',
+          summary: `${act.x !== undefined && act.y !== undefined ? `click(${act.x},${act.y})+` : ''}${act.selectAll ? 'cmd+a+' : ''}type(${JSON.stringify(act.text)})${act.submit ? '+return' : ''}`,
+        })
         const nextIsWait = actions[i + 1]?.type === 'wait'
         if (!nextIsWait) await sleep(85)
       } else if (act.type === 'wait') {
-        const ms = Math.max(50, Math.min(10_000, Math.round(act.ms)))
+        const hasOtherActions = actions.some((a) => a.type !== 'wait')
+        const rawMs = Math.max(50, Math.min(10_000, Math.round(act.ms)))
+        // Compress redundant short trailing waits (<= 1200ms) inside mixed action batches so models
+        // that reflexively append wait(700ms) after every click do not burn 25+ seconds idle.
+        const ms = hasOtherActions && rawMs <= 1200 ? Math.min(rawMs, 140) : rawMs
         await this.driver.request({ cmd: 'status', text: stepHud }, options.signal)
         await sleep(ms)
         executed.push({ index: i, type: 'wait', summary: `wait(${ms}ms)` })
@@ -503,8 +565,10 @@ export class ScreendiveEngine {
       ? { ...afterRaw, warning: warnings.join(' | ') }
       : afterRaw
 
+    this.actionTurnCount += 1
     return {
       revision: this.revision,
+      actionTurn: this.actionTurnCount,
       executed,
       groundingLatencyMs,
       ...(groundingModel ? { groundingModel } : {}),

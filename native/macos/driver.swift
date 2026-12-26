@@ -387,23 +387,28 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
   let clampedMs = max(240, min(650, durationMs))
   let startPt = points[0]
   guard smoothMove(to: startPt, durationMs: 110) else { return false }
+  // Brief hover dwell at start so QtQuick/Canvas overlays activate their hover/selection hitbox
+  Thread.sleep(forTimeInterval: 0.045)
   let src = CGEventSource(stateID: .hidSystemState)
   guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left) else {
     return false
   }
+  down.setIntegerValueField(.mouseEventClickState, value: 1)
   postTagged(down)
-  Thread.sleep(forTimeInterval: 0.065)
+  Thread.sleep(forTimeInterval: 0.075)
 
   let segments = points.count - 1
-  let segDuration = max(80, clampedMs / segments)
+  let segDuration = max(90, clampedMs / segments)
+  var lastPt = startPt
   for seg in 0..<segments {
     let p1 = points[seg]
     let p2 = points[seg + 1]
-    let steps = max(12, segDuration / 12)
+    let steps = max(14, segDuration / 12)
     let stepSleep = Double(segDuration) / 1000.0 / Double(steps)
     for i in 1...steps {
       if SafetyController.shared.aborted {
         if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: currentMouseQuartz(), mouseButton: .left) {
+          up.setIntegerValueField(.mouseEventClickState, value: 1)
           postTagged(up)
         }
         return false
@@ -412,16 +417,21 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
       let ease = segments == 1 ? (0.5 - 0.5 * cos(Double.pi * t)) : t
       let pt = CGPoint(x: p1.x + (p2.x - p1.x) * ease, y: p1.y + (p2.y - p1.y) * ease)
       if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) {
+        drag.setIntegerValueField(.mouseEventClickState, value: 1)
+        drag.setDoubleValueField(.mouseEventDeltaX, value: Double(pt.x - lastPt.x))
+        drag.setDoubleValueField(.mouseEventDeltaY, value: Double(pt.y - lastPt.y))
         postTagged(drag)
         SafetyController.shared.resetHumanAnchor(pt)
       }
+      lastPt = pt
       Thread.sleep(forTimeInterval: stepSleep)
     }
   }
 
   let endPt = points.last!
-  Thread.sleep(forTimeInterval: 0.065)
+  Thread.sleep(forTimeInterval: 0.075)
   if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left) {
+    up.setIntegerValueField(.mouseEventClickState, value: 1)
     postTagged(up)
   }
   SafetyController.shared.resetHumanAnchor(endPt)
@@ -435,11 +445,36 @@ func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
     guard SafetyController.shared.waitReady() else { return false }
   }
   let src = CGEventSource(stateID: .hidSystemState)
-  if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
-    postTagged(ev)
-    return true
+  // QtQuick / Metal scroll views heavily damp synthetic .pixel scroll events without trackpad phase.
+  // Convert pixel deltas to crisp native hardware wheel .line pulses (~1 line per 35px, min 2 lines)
+  // so a single scroll(dy:-1000) scrolls a full inspector panel in 1 call!
+  let toLines: (Int) -> Int = { px in
+    if px == 0 { return 0 }
+    let mag = max(2, min(48, Int((Double(abs(px)) / 32.0).rounded())))
+    return px > 0 ? mag : -mag
   }
-  return false
+  let totalLineX = toLines(Int(dx))
+  let totalLineY = toLines(Int(dy))
+  let maxLines = max(abs(totalLineX), abs(totalLineY))
+  let pulses = max(1, min(10, Int(ceil(Double(maxLines) / 5.0))))
+  var remX = totalLineX
+  var remY = totalLineY
+  for i in 0..<pulses {
+    if !SafetyController.shared.waitReady() { return false }
+    let left = pulses - i
+    let stepX = left == 1 ? remX : Int((Double(remX) / Double(left)).rounded())
+    let stepY = left == 1 ? remY : Int((Double(remY) / Double(left)).rounded())
+    remX -= stepX
+    remY -= stepY
+    guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(stepY), wheel2: Int32(stepX), wheel3: 0) else {
+      return false
+    }
+    postTagged(ev)
+    if i < pulses - 1 {
+      Thread.sleep(forTimeInterval: 0.015)
+    }
+  }
+  return true
 }
 
 let KEY_CODES: [String: CGKeyCode] = [
@@ -876,7 +911,7 @@ func captureAppRegion(
     guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
       return ["ok": false, "error": "jpeg_encode_failed"]
     }
-    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.84]
+    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.88]
     CGImageDestinationAddImage(dest, outImg, opts as CFDictionary)
     CGImageDestinationFinalize(dest)
 

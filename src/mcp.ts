@@ -97,6 +97,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
               key: { type: 'string' },
               background: { type: 'boolean' },
               text: { type: 'string' },
+              selectAll: { type: 'boolean' },
+              submit: { type: 'boolean' },
               ms: { type: 'number' },
               durationMs: { type: 'number' },
               note: { type: 'string' },
@@ -252,7 +254,7 @@ export class ScreendiveMcpServer {
         typeof args.expectedRevision === 'number' ? args.expectedRevision : undefined
       const res = await this.engine.act(bundleId, actions, { expectedRevision })
       const text = [
-        `executed: ${res.executed.map((e) => e.summary).join(' -> ')}`,
+        `turn #${res.actionTurn} executed: ${res.executed.map((e) => e.summary).join(' -> ')}`,
         `timing: exec=${res.executionMs}ms, grounding=${res.groundingLatencyMs}ms${res.groundingModel ? ` (${res.groundingModel})` : ''}`,
         formatObsText(res.after),
       ].join('\n')
