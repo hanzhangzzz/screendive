@@ -6,6 +6,7 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
+let backgroundMode = CommandLine.arguments.contains("--background")
 let MAGIC_TAG: Int64 = 0x5344_4956  // "SDIV"
 
 final class SafetyController {
@@ -43,7 +44,7 @@ final class SafetyController {
     _aborted = true
     _quietGen &+= 1
     lock.unlock()
-    releaseMouseIfNeeded()
+    if !backgroundMode { releaseMouseIfNeeded() }
     HUD.shared.show(
       "🛑 Screendive 已紧急停止 (Double-Esc)",
       bg: NSColor(calibratedRed: 0.75, green: 0.12, blue: 0.15, alpha: 0.92),
@@ -154,7 +155,7 @@ final class SafetyController {
           && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
           SafetyController.shared.handleEscPress()
         }
-      } else if type == .mouseMoved || type == .leftMouseDragged {
+      } else if !backgroundMode && (type == .mouseMoved || type == .leftMouseDragged) {
         SafetyController.shared.noteHumanMouse(event.location)
       }
       return Unmanaged.passUnretained(event)
@@ -226,6 +227,7 @@ final class HUD {
   }
 
   func show(_ text: String, bg: NSColor? = nil, saveActive: Bool = true) {
+    guard !backgroundMode else { return }
     if saveActive { lastActiveText = text }
     DispatchQueue.main.async {
       self.ensurePanel()
@@ -317,13 +319,68 @@ func parseModifierFlags(_ mods: [String]) -> CGEventFlags {
   return flags
 }
 
-func postTagged(_ ev: CGEvent, pid: pid_t? = nil) {
-  ev.setIntegerValueField(.eventSourceUserData, value: MAGIC_TAG)
-  if let targetPid = pid {
-    ev.postToPid(targetPid)
-  } else {
-    ev.post(tap: .cghidEventTap)
+// Resolve each input against the captured PID, window and bounds. Never retarget stale coordinates.
+struct BackgroundWindow {
+  let pid: pid_t
+  let id: CGWindowID
+  let frame: CGRect
+
+  init?(_ req: [String: Any]) {
+    guard let pid = req["pid"] as? Int32, pid > 0,
+          let bid = req["bundleId"] as? String, !bid.isEmpty,
+          let app = findTargetApp(bid, pid: pid), !app.isActive,
+          let id = req["windowId"] as? UInt32,
+          let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+          let window = windows.first, window[kCGWindowOwnerPID as String] as? Int32 == pid,
+          window[kCGWindowIsOnscreen as String] as? Bool == true,
+          let bounds = window[kCGWindowBounds as String] as? [String: Any],
+          let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+          let region = req["region"] as? [Double],
+          region == [frame.minX, frame.minY, frame.width, frame.height] else { return nil }
+    self.pid = pid
+    self.id = id
+    self.frame = frame
   }
+}
+
+// AppKit needs both the NSEvent window number (field 51) and a window-local point.
+// This CoreGraphics symbol is undocumented. Refuse background input if it is absent.
+typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
+let setWindowLocation = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation").map {
+  unsafeBitCast($0, to: SetWindowLocation.self)
+}
+
+func postTagged(_ event: CGEvent, pid: pid_t? = nil, window: BackgroundWindow? = nil) {
+  event.setIntegerValueField(.eventSourceUserData, value: MAGIC_TAG)
+  if let window {
+    event.setIntegerValueField(CGEventField(rawValue: 51)!, value: Int64(window.id))
+    if event.type != .keyDown && event.type != .keyUp {
+      setWindowLocation?(event, CGPoint(x: event.location.x - window.frame.minX, y: event.location.y - window.frame.minY))
+      event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(window.id))
+      event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
+    }
+    event.postToPid(window.pid)
+  } else if let pid {
+    event.postToPid(pid)
+  } else if !backgroundMode {
+    event.post(tap: .cghidEventTap)
+  }
+}
+
+func typeBackground(_ text: String, window: BackgroundWindow) -> Bool {
+  let src = CGEventSource(stateID: .privateState)
+  for ch in text {
+    guard !SafetyController.shared.aborted,
+          let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+          let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return false }
+    let units = Array(String(ch).utf16)
+    for event in [down, up] {
+      event.flags = []
+      event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+      postTagged(event, window: window)
+    }
+  }
+  return true
 }
 
 func currentMouseQuartz() -> CGPoint {
@@ -385,9 +442,9 @@ func waitAvoidAccidentalDoubleClick(at pt: CGPoint) {
   }
 }
 
-func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [String] = []) -> Bool {
-  guard smoothMove(to: pt, durationMs: 110) else { return false }
-  let src = CGEventSource(stateID: .hidSystemState)
+func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [String] = [], window: BackgroundWindow?) -> Bool {
+  guard window != nil || smoothMove(to: pt, durationMs: 110) else { return false }
+  let src = CGEventSource(stateID: window == nil ? .hidSystemState : .privateState)
   let btn: CGMouseButton = right ? .right : .left
   let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
   let upType: CGEventType = right ? .rightMouseUp : .leftMouseUp
@@ -404,9 +461,9 @@ func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [St
       up.setIntegerValueField(.mouseEventClickState, value: Int64(c))
       down.setIntegerValueField(.mouseEventNumber, value: evNum)
       up.setIntegerValueField(.mouseEventNumber, value: evNum)
-      postTagged(down)
+      postTagged(down, window: window)
       Thread.sleep(forTimeInterval: 0.03)
-      postTagged(up)
+      postTagged(up, window: window)
       if !right { recordLeftUp(at: pt) }
     }
     if c < count { Thread.sleep(forTimeInterval: 0.05) }
@@ -415,24 +472,24 @@ func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [St
   return true
 }
 
-func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
+func performDrag(points: [CGPoint], durationMs: Int = 420, window: BackgroundWindow?) -> Bool {
   guard points.count >= 2 else { return false }
   let clampedMs = max(240, min(650, durationMs))
   let startPt = points[0]
-  guard smoothMove(to: startPt, durationMs: 110) else { return false }
+  guard window != nil || smoothMove(to: startPt, durationMs: 110) else { return false }
   // Avoid macOS coalescing a preceding click + immediate drag at the same spot into a double-click
   // (which opens text-edit mode instead of dragging on canvas/design tools).
   waitAvoidAccidentalDoubleClick(at: startPt)
   // Brief hover dwell at start so QtQuick/Canvas overlays activate their hover/selection hitbox
   Thread.sleep(forTimeInterval: 0.045)
-  let src = CGEventSource(stateID: .hidSystemState)
+  let src = CGEventSource(stateID: window == nil ? .hidSystemState : .privateState)
   let evNum = nextMouseEventNumber()
   guard let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: startPt, mouseButton: .left) else {
     return false
   }
   down.setIntegerValueField(.mouseEventClickState, value: 1)
   down.setIntegerValueField(.mouseEventNumber, value: evNum)
-  postTagged(down)
+  postTagged(down, window: window)
   Thread.sleep(forTimeInterval: 0.075)
 
   let segments = points.count - 1
@@ -447,10 +504,10 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
     let stepSleep = Double(segDuration) / 1000.0 / Double(steps)
     for i in 1...steps {
       if SafetyController.shared.aborted {
-        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: currentMouseQuartz(), mouseButton: .left) {
+        if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: window == nil ? currentMouseQuartz() : lastPt, mouseButton: .left) {
           up.setIntegerValueField(.mouseEventClickState, value: 1)
           up.setIntegerValueField(.mouseEventNumber, value: evNum)
-          postTagged(up)
+          postTagged(up, window: window)
         }
         return false
       }
@@ -468,7 +525,7 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
         drag.setIntegerValueField(.mouseEventNumber, value: evNum)
         drag.setIntegerValueField(.mouseEventDeltaX, value: intDx)
         drag.setIntegerValueField(.mouseEventDeltaY, value: intDy)
-        postTagged(drag)
+        postTagged(drag, window: window)
         SafetyController.shared.resetHumanAnchor(pt)
       }
       lastPt = pt
@@ -481,20 +538,20 @@ func performDrag(points: [CGPoint], durationMs: Int = 420) -> Bool {
   if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: endPt, mouseButton: .left) {
     up.setIntegerValueField(.mouseEventClickState, value: 1)
     up.setIntegerValueField(.mouseEventNumber, value: evNum)
-    postTagged(up)
+    postTagged(up, window: window)
     recordLeftUp(at: endPt)
   }
   SafetyController.shared.resetHumanAnchor(endPt)
   return true
 }
 
-func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
-  if let targetPt = pt {
+func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32, window: BackgroundWindow?) -> Bool {
+  if window == nil, let targetPt = pt {
     guard smoothMove(to: targetPt, durationMs: 90) else { return false }
   } else {
     guard SafetyController.shared.waitReady() else { return false }
   }
-  let src = CGEventSource(stateID: .hidSystemState)
+  let src = CGEventSource(stateID: window == nil ? .hidSystemState : .privateState)
   // Native hardware wheel .line pulses calibrated to macOS QtQuick/Electron/Cocoa (~10px per wheel line):
   // - Small magnitudes (<= 30) are sent directly as wheel lines.
   // - Larger magnitudes (> 30) are converted from pixel deltas (~1 line per 10px, capped at 240 lines ~= 2400px)
@@ -525,7 +582,8 @@ func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32) -> Bool {
     guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(stepY), wheel2: Int32(stepX), wheel3: 0) else {
       return false
     }
-    postTagged(ev)
+    if let window { ev.location = pt ?? CGPoint(x: window.frame.midX, y: window.frame.midY) }
+    postTagged(ev, window: window)
     if i < pulses - 1 {
       Thread.sleep(forTimeInterval: 0.01)
     }
@@ -544,7 +602,7 @@ let KEY_CODES: [String: CGKeyCode] = [
   "left": 123, "right": 124, "down": 125, "up": 126,
 ]
 
-func performKey(_ keyName: String, mods: [String], pid: pid_t? = nil) -> Bool {
+func performKey(_ keyName: String, mods: [String], pid: pid_t? = nil, window: BackgroundWindow? = nil) -> Bool {
   guard SafetyController.shared.waitReady() else { return false }
   guard let kc = KEY_CODES[keyName.lowercased()] else { return false }
   let flags = parseModifierFlags(mods)
@@ -553,9 +611,9 @@ func performKey(_ keyName: String, mods: [String], pid: pid_t? = nil) -> Bool {
      let up = CGEvent(keyboardEventSource: src, virtualKey: kc, keyDown: false) {
     down.flags = flags
     up.flags = flags
-    postTagged(down, pid: pid)
+    postTagged(down, pid: pid, window: window)
     Thread.sleep(forTimeInterval: 0.03)
-    postTagged(up, pid: pid)
+    postTagged(up, pid: pid, window: window)
     return true
   }
   return false
@@ -928,12 +986,16 @@ func captureAppRegion(
       return ["ok": false, "error": "no_visible_window", "bundleId": bundleId]
     }
     var unionRect = mainWin.frame
-    for w in appWins { unionRect = unionRect.union(w.frame) }
+    if !backgroundMode {
+      for w in appWins { unionRect = unionRect.union(w.frame) }
+    }
 
     let center = CGPoint(x: unionRect.midX, y: unionRect.midY)
     let disp = content.displays.first(where: { $0.frame.contains(center) }) ?? content.displays.first!
-    let clipped = unionRect.intersection(disp.frame)
-    HUD.shared.moveToDisplayHostingQuartz(x: clipped.origin.x, width: clipped.width, y: clipped.origin.y)
+    let clipped = backgroundMode ? mainWin.frame : unionRect.intersection(disp.frame)
+    if !backgroundMode {
+      HUD.shared.moveToDisplayHostingQuartz(x: clipped.origin.x, width: clipped.width, y: clipped.origin.y)
+    }
 
     var nx1 = 0.0, ny1 = 0.0, nx2 = 1000.0, ny2 = 1000.0
     if let c = cropNorm, c.count == 4 {
@@ -951,15 +1013,15 @@ func captureAppRegion(
     )
 
     let localRect = CGRect(
-      x: subRect.origin.x - disp.frame.origin.x,
-      y: subRect.origin.y - disp.frame.origin.y,
+      x: subRect.origin.x - (backgroundMode ? mainWin.frame.minX : disp.frame.minX),
+      y: subRect.origin.y - (backgroundMode ? mainWin.frame.minY : disp.frame.minY),
       width: subRect.width,
       height: subRect.height
     )
 
     let myPid = ProcessInfo.processInfo.processIdentifier
     let myWins = content.windows.filter { $0.owningApplication?.processID == myPid }
-    let filter = SCContentFilter(display: disp, excludingWindows: myWins)
+    let filter = backgroundMode ? SCContentFilter(desktopIndependentWindow: mainWin) : SCContentFilter(display: disp, excludingWindows: myWins)
 
     let isCropped = (nx1 > 0 || ny1 > 0 || nx2 < 1000 || ny2 < 1000)
     // For cropped magnifier views, render at 2x Retina native detail up to maxDimension
@@ -967,6 +1029,7 @@ func captureAppRegion(
       ? min(2.0, CGFloat(maxDimension) / max(localRect.width, localRect.height))
       : min(1.0, CGFloat(maxDimension) / max(localRect.width, localRect.height))
     let cfg = SCStreamConfiguration()
+    if backgroundMode { cfg.ignoreShadowsSingleWindow = true }
     cfg.sourceRect = localRect
     cfg.width = max(1, Int((localRect.width * capScale).rounded()))
     cfg.height = max(1, Int((localRect.height * capScale).rounded()))
@@ -974,7 +1037,7 @@ func captureAppRegion(
     cfg.showsCursor = false
 
     let rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-    let frameKey = targetPid != nil ? "\(bundleId)#\(pid)" : bundleId
+    let frameKey = backgroundMode ? "\(pid)#\(mainWin.windowID)" : (targetPid != nil ? "\(bundleId)#\(pid)" : bundleId)
     let frameDiff = isCropped ? -1.0 : FrameDiffTracker.shared.computeAndStore(bundleId: frameKey, image: rawImg)
     let outImg = drawGrid ? drawCoordinateGridOverlay(image: rawImg, nx1: nx1, ny1: ny1, nx2: nx2, ny2: ny2) : rawImg
 
@@ -1002,6 +1065,7 @@ func captureAppRegion(
       "menuShortcuts": summary.menuShortcuts,
       "jpegBase64": (data as Data).base64EncodedString(),
     ]
+    if backgroundMode { resp["windowId"] = mainWin.windowID }
     if isCropped {
       resp["crop"] = [nx1, ny1, nx2, ny2]
     }
@@ -1033,11 +1097,32 @@ DispatchQueue.global(qos: .userInitiated).async {
     if trimmed.isEmpty { continue }
     guard let raw = trimmed.data(using: .utf8),
           let req = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
-          let cmd = req["cmd"] as? String else {
+          let command = req["cmd"] as? String else {
       emitJSON(["ok": false, "error": "invalid_json"])
       continue
     }
 
+    var cmd = command
+    var window: BackgroundWindow?
+    if backgroundMode && command != "quit" {
+      guard command == "background", let action = req["action"] as? String,
+            action != "activate", action != "move" else {
+        emitJSON(["ok": false, "error": "unsupported_background_command"])
+        continue
+      }
+      cmd = action
+      if ["click", "drag", "scroll", "key", "type"].contains(cmd) {
+        guard setWindowLocation != nil else {
+          emitJSON(["ok": false, "error": "background_input_unsupported_on_this_macos"])
+          continue
+        }
+        guard let target = BackgroundWindow(req) else {
+          emitJSON(["ok": false, "error": "background_target_active_or_changed_reobserve"])
+          continue
+        }
+        window = target
+      }
+    }
     if let hudText = req["hud"] as? String, !hudText.isEmpty {
       HUD.shared.show(hudText, saveActive: true)
     }
@@ -1177,7 +1262,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       let count = (req["count"] as? NSNumber)?.intValue ?? 1
       let mods = (req["mods"] as? [String]) ?? []
       SafetyController.shared.setBusy(true)
-      let ok = performClick(at: CGPoint(x: x, y: y), right: right, count: count, mods: mods)
+      let ok = performClick(at: CGPoint(x: x, y: y), right: right, count: count, mods: mods, window: window)
       SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
@@ -1195,7 +1280,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       }
       let ms = (req["durationMs"] as? NSNumber)?.intValue ?? 520
       SafetyController.shared.setBusy(true)
-      let ok = performDrag(points: pts, durationMs: ms)
+      let ok = performDrag(points: pts, durationMs: ms, window: window)
       SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
@@ -1208,7 +1293,7 @@ DispatchQueue.global(qos: .userInitiated).async {
         pt = CGPoint(x: x, y: y)
       }
       SafetyController.shared.setBusy(true)
-      let ok = performScroll(at: pt, dx: dx, dy: dy)
+      let ok = performScroll(at: pt, dx: dx, dy: dy, window: window)
       SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
@@ -1217,16 +1302,20 @@ DispatchQueue.global(qos: .userInitiated).async {
       let k = (req["key"] as? String) ?? ""
       let mods = (req["mods"] as? [String]) ?? []
       let reqPid = (req["pid"] as? NSNumber).map { pid_t($0.int32Value) }
-      var targetPid: pid_t? = nil
-      if (req["background"] as? Bool) == true {
+      var targetPid = window?.pid
+      if !backgroundMode && (req["background"] as? Bool) == true {
         if let explicitPid = reqPid {
           targetPid = findTargetApp((req["bundleId"] as? String) ?? "", pid: explicitPid)?.processIdentifier
         } else if let bid = req["bundleId"] as? String, !bid.isEmpty {
           targetPid = findTargetApp(bid)?.processIdentifier
         }
+        if targetPid == nil {
+          emitJSON(["ok": false, "error": "background_target_missing"])
+          continue
+        }
       }
       SafetyController.shared.setBusy(true)
-      let ok = performKey(k, mods: mods, pid: targetPid)
+      let ok = performKey(k, mods: mods, pid: targetPid, window: window)
       SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
@@ -1234,7 +1323,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       let t = (req["text"] as? String) ?? ""
       SafetyController.shared.setBusy(true)
-      let ok = performTypeText(t)
+      let ok = window.map { typeBackground(t, window: $0) } ?? performTypeText(t)
       SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
