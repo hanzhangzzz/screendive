@@ -52,7 +52,7 @@ final class SafetyController {
     HUD.shared.show(
       "🛑 Screendive 已紧急停止 (Double-Esc)",
       bg: NSColor(calibratedRed: 0.75, green: 0.12, blue: 0.15, alpha: 0.92),
-      saveActive: false
+      saveActive: false, transient: true
     )
   }
 
@@ -318,7 +318,8 @@ final class HUD {
   static let shared = HUD()
   private var panel: NSPanel?
   private var label: NSTextField?
-  private var lastActiveText: String = "🟢 Screendive Ready · 动鼠让权 · 双击 Esc 急停"
+  private var lastActiveText: String?
+  private var dismissal: DispatchWorkItem?
   private let defaultBg = NSColor(calibratedRed: 0.08, green: 0.11, blue: 0.16, alpha: 0.88)
 
   private func ensurePanel() {
@@ -335,6 +336,7 @@ final class HUD {
       backing: .buffered,
       defer: false
     )
+    p.animationBehavior = .none
     p.level = .statusBar
     p.isOpaque = false
     p.backgroundColor = .clear
@@ -350,7 +352,7 @@ final class HUD {
     box.layer?.borderWidth = 1
     box.layer?.borderColor = NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor
 
-    let tf = NSTextField(labelWithString: lastActiveText)
+    let tf = NSTextField(labelWithString: "")
     tf.frame = NSRect(x: 16, y: 7, width: width - 32, height: 22)
     tf.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .medium)
     tf.textColor = .white
@@ -363,23 +365,32 @@ final class HUD {
     self.label = tf
   }
 
-  func show(_ text: String, bg: NSColor? = nil, saveActive: Bool = true) {
+  func show(_ text: String, bg: NSColor? = nil, saveActive: Bool = true, transient: Bool = false) {
     guard !backgroundMode else { return }
-    if saveActive { lastActiveText = text }
     DispatchQueue.main.async {
+      self.dismissal?.cancel()
+      if transient { self.lastActiveText = nil }
+      else if saveActive { self.lastActiveText = text }
       self.ensurePanel()
       self.label?.stringValue = text
-      if let c = bg ?? (saveActive ? self.defaultBg : nil) {
-        self.panel?.contentView?.layer?.backgroundColor = c.cgColor
-      }
+      self.panel?.contentView?.layer?.backgroundColor = (bg ?? self.defaultBg).cgColor
       self.panel?.orderFrontRegardless()
+      // Even if the caller abandons a task without stop, never pin a stale label indefinitely.
+      let dismiss = DispatchWorkItem { self.hideOnMain() }
+      self.dismissal = dismiss
+      DispatchQueue.main.asyncAfter(deadline: .now() + (transient ? 1.5 : 15), execute: dismiss)
     }
   }
 
+  private func hideOnMain() {
+    dismissal?.cancel()
+    dismissal = nil
+    lastActiveText = nil
+    panel?.orderOut(nil)
+  }
+
   func hide() {
-    DispatchQueue.main.async {
-      self.panel?.orderOut(nil)
-    }
+    DispatchQueue.main.async { self.hideOnMain() }
   }
 
   func moveToDisplayHostingQuartz(x qx: CGFloat, width qw: CGFloat, y qy: CGFloat) {
@@ -397,7 +408,11 @@ final class HUD {
   }
 
   func restoreActiveStyle() {
-    show(lastActiveText, bg: defaultBg, saveActive: false)
+    DispatchQueue.main.async {
+      guard let text = self.lastActiveText else { return }
+      self.label?.stringValue = text
+      self.panel?.contentView?.layer?.backgroundColor = self.defaultBg.cgColor
+    }
   }
 }
 
@@ -1242,7 +1257,16 @@ nsApp.setActivationPolicy(.accessory)
 SafetyController.shared.startEventTap()
 
 DispatchQueue.global(qos: .userInitiated).async {
-  while let line = readLine() {
+  // Wait only between commands. A slow capture, drag or human pause must never be
+  // interrupted by the idle deadline. Keep stdio from reading ahead past poll().
+  setvbuf(stdin, nil, _IONBF, 0)
+  var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+  var stopped = false
+  while true {
+    let ready = poll(&input, 1, stopped ? 1500 : 60000)
+    if ready < 0 && errno == EINTR { continue }
+    guard ready > 0, let line = readLine() else { break }
+    stopped = false
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { continue }
     guard let raw = trimmed.data(using: .utf8),
@@ -1303,11 +1327,14 @@ DispatchQueue.global(qos: .userInitiated).async {
 
     case "status":
       if let text = req["text"] as? String {
-        HUD.shared.show(text, saveActive: true)
+        // Already-running MCP hosts may still send the 0.1.6 status-only stop.
+        stopped = req["stopped"] as? Bool == true || text.hasPrefix("⏹ Screendive 已停止:")
+        HUD.shared.show(text, transient: stopped)
       }
       emitJSON(["ok": true])
 
     case "hide_hud":
+      stopped = req["stopped"] as? Bool == true
       if backgroundMode { DispatchQueue.main.sync { BackgroundCursor.shared.hide() } }
       HUD.shared.hide()
       emitJSON(["ok": true])

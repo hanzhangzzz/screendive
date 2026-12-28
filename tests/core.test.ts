@@ -1,8 +1,11 @@
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { describe, expect, it, vi } from 'vitest'
 import {
   AccessPolicy,
   LoopBreaker,
   MacOSDriver,
+  resolveDefaultMacOSBinary,
   parseBatchPointsFromText,
   resolveVlmEndpoint,
   ScreendiveEngine,
@@ -158,6 +161,45 @@ describe('background mode', () => {
       }
     } finally {
       await driver.dispose()
+    }
+  })
+})
+
+describe('stop lifecycle', () => {
+  it('does not start a new helper for a redundant stop', async () => {
+    const driver = new MacOSDriver('/no/such/helper')
+    try {
+      expect(await driver.request({ cmd: 'status', stopped: true })).toEqual({ ok: true })
+    } finally {
+      await driver.dispose()
+    }
+  })
+
+  it('drops the delayed final capture when stop interrupts a wait', async () => {
+    const engine = new ScreendiveEngine({ mode: 'background' })
+    const driver = vi.spyOn(MacOSDriver.prototype, 'request').mockImplementation(async req => {
+      if (req.cmd === 'status') await engine.stop()
+      return { ok: true, pid: 42, windowId: 17, region: [50, 40, 400, 300], imageSize: [400, 300] }
+    })
+    try {
+      await expect(engine.act('test.app', [{ type: 'wait', ms: 50 }])).rejects.toThrow(/stopped/)
+      expect(driver.mock.calls.map(([r]) => r.cmd)).toEqual(['reset_abort', 'capture', 'status', 'hide_hud'])
+    } finally {
+      driver.mockRestore()
+      await engine.dispose()
+    }
+  })
+
+  it('reaps a stopped native helper with stdin still open', async () => {
+    const proc = spawn(resolveDefaultMacOSBinary(), ['--background'])
+    try {
+      const exited = once(proc, 'exit')
+      proc.stdin.write(JSON.stringify({ cmd: 'background', action: 'hide_hud', stopped: true }) + '\n')
+      const [reply] = await once(proc.stdout, 'data')
+      expect(JSON.parse(reply.toString())).toMatchObject({ ok: true })
+      expect(await exited).toEqual([0, null])
+    } finally {
+      if (proc.exitCode === null) proc.kill()
     }
   })
 })

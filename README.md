@@ -120,6 +120,7 @@ export SCREENDIVE_VLM_MODEL="qwen/qwen3-vl-30b-a3b-instruct"
 - **Action chunking & compound primitives**: Runs 1–8 ordered steps per turn (including compound `key(x,y)` and `type(x,y,selectAll,submit)`) and returns an automatic post-action verification screenshot (`~145ms`), cutting turn counts by 33%.
 - **Skydive-grade human-in-the-loop safety**:
   - **Translucent non-activating HUD** at the top of your screen so you always know when the agent is acting.
+  - The stop notice clears after 1.5 seconds. If a client abandons a task, stale HUD text expires after about 15 seconds. The native helper exits after 1.5 seconds of inactivity following stop or 60 seconds between commands otherwise. The MCP connection stays available and starts a new helper on demand.
   - **Pointer Quiet Period**: Move your physical mouse at any time to pause immediately; stops interfering and auto-resumes cleanly once idle.
   - **Double-Esc Emergency Stop**: Hardware-level global tap cancels execution immediately.
   - **Frame-Diff Loop Breaker**: Stops blind retry loops automatically when the UI stops responding.

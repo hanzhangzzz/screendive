@@ -73,6 +73,11 @@ export class MacOSDriver {
       }
     }
 
+    // A helper can close its pipe at the idle boundary. Fail the request once,
+    // never replay input whose delivery is uncertain.
+    child.stdin.on('error', (err) => {
+      if (this.proc === child) failPending(err.message)
+    })
     child.on('error', (err) => {
       failPending(`screendive-macos process error: ${err.message}`)
     })
@@ -92,6 +97,7 @@ export class MacOSDriver {
   request(payload: Record<string, unknown>, signal?: AbortSignal): Promise<DriverResponse> {
     const run = async (): Promise<DriverResponse> => {
       if (signal?.aborted) throw new Error('Operation aborted')
+      if (payload.stopped && !this.proc) return { ok: true }
       this.ensureStarted()
       return new Promise<DriverResponse>((resolvePromise, rejectPromise) => {
         const onAbort = () => {
