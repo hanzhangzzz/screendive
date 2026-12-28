@@ -37,6 +37,7 @@ if (args.includes('--help') || args.includes('-h')) {
       '',
       'Usage:',
       '  npx -y screendive          Start the stdio MCP server (for Claude Code, Codex, Cursor, OpenCode)',
+      '  npx -y screendive --background   Target a running app without activation (beta)',
       '  npx -y screendive doctor   Check macOS Accessibility/Screen Recording permissions & VLM config',
       '',
       'DeepSeek Harness (DSH) one-command install:',
@@ -47,7 +48,7 @@ if (args.includes('--help') || args.includes('-h')) {
 } else if (args[0] === 'doctor') {
   void runDoctor()
 } else {
-  const server = new ScreendiveMcpServer()
+  const server = new ScreendiveMcpServer(args.includes('--background') ? { mode: 'background' } : {})
   server.attach(process.stdin, process.stdout)
 
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {

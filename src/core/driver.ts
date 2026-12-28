@@ -40,7 +40,7 @@ export class MacOSDriver {
   private sendChain: Promise<unknown> = Promise.resolve()
   private disposed = false
 
-  constructor(binaryPath?: string) {
+  constructor(binaryPath?: string, private readonly background = false) {
     this.binaryPath = binaryPath ?? resolveDefaultMacOSBinary()
   }
 
@@ -48,7 +48,7 @@ export class MacOSDriver {
     if (this.disposed) throw new Error('MacOSDriver has been disposed')
     if (this.proc && this.proc.exitCode === null && !this.proc.killed) return
 
-    const child = spawn(this.binaryPath, [], {
+    const child = spawn(this.binaryPath, this.background ? ['--background'] : [], {
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     const rl = createInterface({ input: child.stdout })
@@ -108,7 +108,9 @@ export class MacOSDriver {
             rejectPromise(err)
           },
         })
-        this.proc!.stdin.write(`${JSON.stringify(payload)}\n`)
+        // A pre-background driver must reject these requests instead of sending global input.
+        const request = this.background ? { ...payload, cmd: 'background', action: payload.cmd } : payload
+        this.proc!.stdin.write(`${JSON.stringify(request)}\n`)
       })
     }
 

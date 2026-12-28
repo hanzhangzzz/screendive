@@ -87,6 +87,15 @@ npx -y screendive doctor
 
 ---
 
+## Background mode (macOS beta)
+
+Foreground control remains the default. From a build of this checkout, start the MCP server with `node lib/cli.js --background` or set `SCREENDIVE_MODE=background` in the MCP or DSH process environment and restart it. Check that `--help` lists the flag first. Older releases can silently ignore it and run in the foreground. DSH plugin config accepts `mode: background`. The SDK uses `new ScreendiveEngine({ mode: 'background' })`. Explicit configuration takes precedence over the environment.
+
+- Open the target first, leave it unminimized, then switch to another app. Screendive captures the largest on-screen window of the selected process even when covered. Use `pid` to distinguish instances. Separate popovers and secondary windows are outside that capture.
+- Input goes directly to the captured process and window. The driver skips activation, physical pointer movement, clipboard paste and the HUD. You can move your mouse while it works. Double Esc still stops input.
+- Input stops if the target is active, missing or has moved or resized. Observe again after a window change. The driver never retries with global input.
+- Check the returned screenshot. Apps can ignore inactive-window events, reject Unicode input or bring themselves forward. Click the text field before typing. Background input uses an undocumented macOS window-coordinate API and fails closed if unavailable. The benchmarks above use foreground mode.
+
 ## Optional: Semantic VLM Grounding
 
 Screendive works out of the box using normalized `0..1000` coordinates overlaid onto every capture (`<5ms` local CoreGraphics grid). To unlock single-roundtrip semantic `target` grounding (~5px median accuracy on dense 24×24 icons), point it at any OpenAI-compatible VLM endpoint (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`):

@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   AccessPolicy,
   LoopBreaker,
+  MacOSDriver,
   parseBatchPointsFromText,
   resolveVlmEndpoint,
   ScreendiveEngine,
@@ -120,6 +121,43 @@ describe('ScreendiveEngine native macOS driver integration (non-intrusive)', () 
       ).rejects.toThrow(/pid_not_running_or_bundle_mismatch/)
     } finally {
       await engine.dispose()
+    }
+  })
+})
+
+describe('background mode', () => {
+  it('pins compound actions to the observed window without activation, including cached batches', async () => {
+    const driver = vi.spyOn(MacOSDriver.prototype, 'request').mockResolvedValue({
+      ok: true, pid: 42, windowId: 17, region: [50, 40, 400, 300], imageSize: [400, 300], frameDiff: 2,
+    })
+    const engine = new ScreendiveEngine({ mode: 'background' })
+    try {
+      await engine.observe('test.app', { activate: true })
+      await engine.act('test.app', [{ type: 'type', x: 100, y: 200, text: '中文', selectAll: true, submit: true }])
+      await engine.act('test.app', [{ type: 'scroll', dy: -3 }])
+      const requests = driver.mock.calls.map(([req]) => req)
+      expect(requests.map(r => r.cmd)).toEqual([
+        'reset_abort', 'capture', 'click', 'key', 'type', 'key', 'capture', 'scroll', 'capture',
+      ])
+      for (const r of requests.slice(2)) {
+        expect(r.pid).toBe(42)
+        if (r.cmd !== 'capture') expect(r).toMatchObject({ windowId: 17, bundleId: 'test.app', region: [50, 40, 400, 300] })
+      }
+    } finally {
+      driver.mockRestore()
+      await engine.dispose()
+    }
+  })
+
+  it('rejects activation and unbound input in the native helper', async () => {
+    const driver = new MacOSDriver(undefined, true)
+    try {
+      expect(await driver.request({ cmd: 'activate' })).toMatchObject({ ok: false, error: 'unsupported_background_command' })
+      for (const cmd of ['click', 'drag', 'scroll', 'key', 'type']) {
+        expect(await driver.request({ cmd })).toMatchObject({ ok: false, error: expect.stringMatching(/^background_/) })
+      }
+    } finally {
+      await driver.dispose()
     }
   })
 })

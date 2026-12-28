@@ -14,6 +14,7 @@ export const name = 'screendive'
 export const inject = ['tools', 'systemPrompt', 'attachments']
 
 export interface Config {
+  mode?: 'foreground' | 'background'
   timeoutMs?: number
   maxDimension?: number
   allowBundles?: string[]
@@ -23,6 +24,7 @@ export interface Config {
 }
 
 export const Config: z<Config> = z.object({
+  mode: z.union([z.const('foreground'), z.const('background')]),
   timeoutMs: z.number().default(90_000),
   maxDimension: z.number().default(1440),
   allowBundles: z.array(z.string()).default([]),
@@ -35,7 +37,7 @@ const SYSTEM_GUIDANCE = [
   'For native macOS desktop GUI tasks, use the `screendive_*` tools directly.',
   '1) Every screenshot from `screendive_observe` and `screendive_act` includes a normalized `0..1000` cyan coordinate ruler (major lines every 100, dashed midlines every 50). Use `screendive_observe` to inspect a window initially (or with optional `crop: [x1, y1, x2, y2]` if a small control is hard to read).',
   '2) `screendive_act` executes 1–8 sequential actions (`click`, `drag`, `scroll`, `key`, `type`, `wait`) in one call and automatically returns the updated window screenshot. Batch clearly visible deterministic steps together when appropriate.',
-  '3) Compound conveniences: `key` accepts optional `x, y` (click before pressing); `type` accepts optional `x, y, count, selectAll, submit` and natively enters ASCII via keystrokes and non-ASCII/CJK via clipboard paste. `scroll` accepts either wheel lines (`|dy| <= 30`) or pixel deltas (`|dy| > 30`).',
+  '3) Compound conveniences: `key` accepts optional `x, y` (click before pressing); `type` accepts optional `x, y, count, selectAll, submit` and uses direct Unicode events in background mode. Background mode requires a running inactive app. Check the screenshot because some controls ignore background events. `scroll` accepts either wheel lines (`|dy| <= 30`) or pixel deltas (`|dy| > 30`).',
   '4) Stop immediately if the user triggers Double-Esc emergency stop.',
 ].join(' ')
 
@@ -79,6 +81,7 @@ function renderWithScreenshot(shot: SavedShotRef | undefined, summary: string): 
 
 export function apply(ctx: Context, config: Config = {}): void {
   const engine = new ScreendiveEngine({
+    mode: config.mode,
     maxDimension: config.maxDimension ?? 1344,
     access: {
       allowBundles: config.allowBundles,

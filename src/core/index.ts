@@ -32,6 +32,7 @@ export interface WindowObservation {
   readonly revision: number
   readonly bundleId: string
   readonly pid: number
+  readonly windowId?: number
   /** Global Quartz screen region [x, y, width, height] covered by this capture. */
   readonly region: readonly [number, number, number, number]
   readonly imageSize: readonly [number, number]
@@ -130,6 +131,7 @@ export interface ActBatchResult {
 }
 
 export interface ScreendiveConfig {
+  readonly mode?: 'foreground' | 'background'
   readonly binaryPath?: string
   readonly maxDimension?: number
   readonly access?: AccessPolicyConfig
@@ -137,6 +139,7 @@ export interface ScreendiveConfig {
 }
 
 export class ScreendiveEngine {
+  private readonly background: boolean
   private readonly driver: MacOSDriver
   private readonly access: AccessPolicy
   private readonly loopBreaker = new LoopBreaker()
@@ -147,7 +150,10 @@ export class ScreendiveEngine {
   private lastCaptureByBundle = new Map<string, WindowObservation>()
 
   constructor(config: ScreendiveConfig = {}) {
-    this.driver = new MacOSDriver(config.binaryPath)
+    const mode = config.mode ?? process.env.SCREENDIVE_MODE ?? 'foreground'
+    if (mode !== 'foreground' && mode !== 'background') throw new Error('Invalid SCREENDIVE_MODE: expected foreground or background')
+    this.background = mode === 'background'
+    this.driver = new MacOSDriver(config.binaryPath, this.background)
     this.access = new AccessPolicy(config.access)
     this.maxDimension = config.maxDimension ?? 1440
     this.vlmConfig = config.vlm ?? {}
@@ -205,7 +211,7 @@ export class ScreendiveEngine {
       await this.driver.request({ cmd: 'reset_abort' }, options.signal)
     }
 
-    if (options.activate !== false) {
+    if (!this.background && options.activate !== false) {
       const actRes = await this.driver.request(
         {
           cmd: 'activate',
@@ -225,11 +231,12 @@ export class ScreendiveEngine {
     const prevObs = this.lastCaptureByBundle.get(targetKey)
     const isCropped = Boolean(options.crop && options.crop.length === 4)
     const includeAX = (!options.fast && !isCropped) || !prevObs
+    const capturePid = targetPid ?? (this.background && options.fast ? prevObs?.pid : undefined)
     const cap = await this.driver.request(
       {
         cmd: 'capture',
         bundleId,
-        ...(targetPid !== undefined ? { pid: targetPid } : {}),
+        ...(capturePid !== undefined ? { pid: capturePid } : {}),
         maxDimension: this.maxDimension,
         includeAX,
         grid: options.grid !== false,
@@ -248,6 +255,7 @@ export class ScreendiveEngine {
       revision: this.revision,
       bundleId,
       pid: Number(cap.pid),
+      ...(this.background ? { windowId: Number(cap.windowId) } : {}),
       region: [regionArr[0], regionArr[1], regionArr[2], regionArr[3]],
       imageSize: [imgSizeArr[0], imgSizeArr[1]],
       bytes: Number(cap.bytes),
@@ -315,7 +323,7 @@ export class ScreendiveEngine {
         hud: `🟢 Screendive 视觉定位中 (${targetLabel})... [动鼠让权 · 双击Esc急停]`,
         signal: options.signal,
       })
-    } else {
+    } else if (!this.background) {
       const actRes = await this.driver.request(
         {
           cmd: 'activate',
@@ -359,6 +367,12 @@ export class ScreendiveEngine {
       ry + (ny / 1000) * rh,
     ]
 
+    // Bind every sub-action, including compound key/type, to the exact captured window.
+    const input = (payload: Record<string, unknown>, signal?: AbortSignal) =>
+      this.driver.request(this.background
+        ? { ...payload, bundleId, pid: baseObs.pid, windowId: baseObs.windowId, region: baseObs.region }
+        : payload, signal)
+
     let gCursor = 0
     const executed: ExecutedActionRecord[] = []
     const warnings: string[] = []
@@ -392,7 +406,7 @@ export class ScreendiveEngine {
         }
 
         const [sx, sy] = normToScreen(pt.x, pt.y)
-        const res = await this.driver.request(
+        const res = await input(
           {
             cmd: 'click',
             x: sx,
@@ -440,7 +454,7 @@ export class ScreendiveEngine {
           pTo,
         ]
         const screenPoints = allNorm.map((p) => normToScreen(p.x, p.y))
-        const res = await this.driver.request(
+        const res = await input(
           {
             cmd: 'drag',
             points: screenPoints,
@@ -469,7 +483,7 @@ export class ScreendiveEngine {
           screenXY = normToScreen(act.x, act.y)
           resolved = [{ x: act.x, y: act.y }]
         }
-        const res = await this.driver.request(
+        const res = await input(
           {
             cmd: 'scroll',
             ...(screenXY ? { x: screenXY[0], y: screenXY[1] } : {}),
@@ -491,14 +505,14 @@ export class ScreendiveEngine {
       } else if (act.type === 'key') {
         if (act.x !== undefined && act.y !== undefined) {
           const [sx, sy] = normToScreen(act.x, act.y)
-          const clkRes = await this.driver.request(
+          const clkRes = await input(
             { cmd: 'click', x: sx, y: sy, button: 'left', count: 1, mods: [], hud: stepHud },
             options.signal,
           )
           this.assertDriverOk(clkRes)
           await sleep(80)
         }
-        const res = await this.driver.request(
+        const res = await input(
           {
             cmd: 'key',
             key: act.key,
@@ -525,7 +539,7 @@ export class ScreendiveEngine {
       } else if (act.type === 'type') {
         if (act.x !== undefined && act.y !== undefined) {
           const [sx, sy] = normToScreen(act.x, act.y)
-          const clkRes = await this.driver.request(
+          const clkRes = await input(
             { cmd: 'click', x: sx, y: sy, button: 'left', count: act.count ?? 1, mods: [], hud: stepHud },
             options.signal,
           )
@@ -533,7 +547,7 @@ export class ScreendiveEngine {
           await sleep(85)
         }
         if (act.selectAll) {
-          const selRes = await this.driver.request(
+          const selRes = await input(
             {
               cmd: 'key',
               key: 'a',
@@ -548,7 +562,7 @@ export class ScreendiveEngine {
           this.assertDriverOk(selRes)
           await sleep(60)
         }
-        const res = await this.driver.request(
+        const res = await input(
           {
             cmd: 'type',
             text: act.text,
@@ -559,7 +573,7 @@ export class ScreendiveEngine {
         this.assertDriverOk(res)
         if (act.submit) {
           await sleep(70)
-          const subRes = await this.driver.request(
+          const subRes = await input(
             {
               cmd: 'key',
               key: 'return',
