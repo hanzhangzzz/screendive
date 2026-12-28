@@ -93,6 +93,7 @@ Foreground control remains the default. From a build of this checkout, start the
 
 - Open the target first, leave it unminimized, then switch to another app. Screendive captures the largest on-screen window of the selected process even when covered. Use `pid` to distinguish instances. Separate popovers and secondary windows are outside that capture.
 - Input goes directly to the captured process and window. The driver skips activation, physical pointer movement, clipboard paste and the HUD. You can move your mouse while it works. Double Esc still stops input.
+- A small teal pointer marks the agent’s actions. It pulses on click, follows drags and shows a badge for scrolling or typing. The keyboard badge uses the last pointer location or the top of the window. The overlay passes clicks through, stays out of target screenshots and fades after a second of inactivity.
 - Input stops if the target is active, missing or has moved or resized. Observe again after a window change. The driver never retries with global input.
 - Check the returned screenshot. Apps can ignore inactive-window events, reject Unicode input or bring themselves forward. Click the text field before typing. Background input uses an undocumented macOS window-coordinate API and fails closed if unavailable. The benchmarks above use foreground mode.
 

@@ -184,7 +184,7 @@ export class ScreendiveEngine {
     this.actionTurnCount = 0
     this.loopBreaker.reset()
     await this.driver.request({
-      cmd: 'status',
+      cmd: this.background ? 'hide_hud' : 'status',
       text: `⏹ Screendive 已停止: ${reason}`,
     }).catch(() => undefined)
     return { revision: this.revision }
