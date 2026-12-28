@@ -44,7 +44,11 @@ final class SafetyController {
     _aborted = true
     _quietGen &+= 1
     lock.unlock()
-    if !backgroundMode { releaseMouseIfNeeded() }
+    if backgroundMode {
+      DispatchQueue.main.async { BackgroundCursor.shared.hide() }
+    } else {
+      releaseMouseIfNeeded()
+    }
     HUD.shared.show(
       "🛑 Screendive 已紧急停止 (Double-Esc)",
       bg: NSColor(calibratedRed: 0.75, green: 0.12, blue: 0.15, alpha: 0.92),
@@ -173,6 +177,121 @@ final class SafetyController {
       let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
       CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
       CGEvent.tapEnable(tap: tap, enable: true)
+    }
+  }
+}
+
+// Display only. This panel never participates in hit testing or target-window capture.
+final class BackgroundCursor: NSView {
+  static let shared = BackgroundCursor(frame: NSRect(x: 0, y: 0, width: 76, height: 76))
+  override var isFlipped: Bool { true }
+  private let tip = CGPoint(x: 25, y: 25)
+  private let ink = NSColor(srgbRed: 0.02, green: 0.53, blue: 0.48, alpha: 1)
+  private var lastWindow: CGWindowID?
+  private var lastPoint: CGPoint?
+  private var pulseStart: TimeInterval = 0
+  private var lastUpdate: TimeInterval = 0
+  private var timer: Timer?
+  private var symbol = "sparkles"
+
+  private lazy var overlay: NSPanel = {
+    let panel = NSPanel(contentRect: bounds, styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+    panel.animationBehavior = .none
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = false
+    panel.ignoresMouseEvents = true
+    panel.hidesOnDeactivate = false
+    panel.level = .statusBar
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    panel.contentView = self
+    return panel
+  }()
+
+  func show(_ target: BackgroundWindow, at point: CGPoint?, symbol: String, pulse: Bool = false) {
+    guard !SafetyController.shared.aborted, let primary = NSScreen.screens.first else { return }
+    if lastWindow != target.id { lastPoint = nil }
+    lastWindow = target.id
+    if let point { lastPoint = point }
+    // Keyboard events carry the user's physical pointer location. Never follow it.
+    let pos = lastPoint ?? CGPoint(x: target.frame.midX, y: target.frame.minY + 16)
+    lastUpdate = ProcessInfo.processInfo.systemUptime
+    if pulse { pulseStart = lastUpdate } else if point != nil { pulseStart = 0 }
+    self.symbol = symbol
+    overlay.setFrameOrigin(NSPoint(x: pos.x - tip.x, y: primary.frame.maxY - pos.y - bounds.height + tip.y))
+    overlay.alphaValue = 1
+    if !overlay.isVisible { overlay.orderFrontRegardless() }
+    needsDisplay = true
+    if timer == nil {
+      timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - self.lastUpdate
+        if elapsed >= 1.25 { self.hide(); return }
+        if elapsed > 1 { self.overlay.alphaValue = (1.25 - elapsed) * 4 }
+        if self.pulseStart > 0 {
+          self.needsDisplay = true
+          if now - self.pulseStart >= 0.4 { self.pulseStart = 0 }
+        }
+      }
+    }
+  }
+
+  func hide() {
+    guard let timer else { return }
+    timer.invalidate()
+    self.timer = nil
+    overlay.orderOut(nil)
+    lastWindow = nil
+    lastPoint = nil
+    pulseStart = 0
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    NSColor.clear.setFill()
+    bounds.fill(using: .copy)
+    let progress = (ProcessInfo.processInfo.systemUptime - pulseStart) / 0.4
+    if progress < 1 {
+      let radius = 5 + 17 * progress
+      let ring = NSBezierPath(ovalIn: NSRect(x: tip.x - radius, y: tip.y - radius,
+                                           width: radius * 2, height: radius * 2))
+      ink.withAlphaComponent(0.18 * (1 - progress)).setFill()
+      ring.fill()
+      ink.withAlphaComponent(1 - progress).setStroke()
+      ring.lineWidth = 2.5
+      ring.stroke()
+    }
+
+    let arrow = NSBezierPath()
+    arrow.move(to: tip)
+    for (x, y) in [(3, 23), (9, 17), (14, 26), (19, 23), (14, 14), (22, 13)] {
+      arrow.line(to: CGPoint(x: tip.x + CGFloat(x), y: tip.y + CGFloat(y)))
+    }
+    arrow.close()
+    arrow.lineJoinStyle = .round
+    let badge = NSBezierPath(ovalIn: NSRect(x: 44, y: 42, width: 21, height: 21))
+    NSGraphicsContext.saveGraphicsState()
+    let shadow = NSShadow()
+    shadow.shadowColor = NSColor.black.withAlphaComponent(0.4)
+    shadow.shadowOffset = NSSize(width: 0, height: -1)
+    shadow.shadowBlurRadius = 3
+    shadow.set()
+    NSColor.white.setStroke()
+    for shape in [arrow, badge] {
+      shape.lineWidth = 3.5
+      shape.stroke()
+    }
+    NSGraphicsContext.restoreGraphicsState()
+    ink.setFill()
+    arrow.fill()
+    badge.fill()
+    let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
+      .applying(.init(paletteColors: [.white]))
+    if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+      let scale = min(15 / image.size.width, 14 / image.size.height)
+      let w = image.size.width * scale, h = image.size.height * scale
+      image.draw(in: NSRect(x: 54.5 - w / 2, y: 52.5 - h / 2, width: w, height: h),
+                 from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
   }
 }
@@ -360,6 +479,19 @@ func postTagged(_ event: CGEvent, pid: pid_t? = nil, window: BackgroundWindow? =
       event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(window.id))
     }
     event.postToPid(window.pid)
+    let point = event.location
+    switch event.type {
+    case .leftMouseDown, .rightMouseDown:
+      DispatchQueue.main.async { BackgroundCursor.shared.show(window, at: point, symbol: "sparkles", pulse: true) }
+    case .leftMouseDragged:
+      DispatchQueue.main.async { BackgroundCursor.shared.show(window, at: point, symbol: "arrow.up.and.down.and.arrow.left.and.right") }
+    case .scrollWheel:
+      let dy = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+      let dx = event.getIntegerValueField(.scrollWheelEventDeltaAxis2)
+      let symbol = dy != 0 ? (dy > 0 ? "chevron.up.2" : "chevron.down.2") : (dx > 0 ? "chevron.left.2" : "chevron.right.2")
+      DispatchQueue.main.async { BackgroundCursor.shared.show(window, at: point, symbol: symbol) }
+    default: break
+    }
   } else if let pid {
     event.postToPid(pid)
   } else if !backgroundMode {
@@ -1158,6 +1290,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       emitJSON(["ok": true])
 
     case "hide_hud":
+      if backgroundMode { DispatchQueue.main.sync { BackgroundCursor.shared.hide() } }
       HUD.shared.hide()
       emitJSON(["ok": true])
 
@@ -1316,6 +1449,9 @@ DispatchQueue.global(qos: .userInitiated).async {
       }
       SafetyController.shared.setBusy(true)
       let ok = performKey(k, mods: mods, pid: targetPid, window: window)
+      if ok, let window {
+        DispatchQueue.main.async { BackgroundCursor.shared.show(window, at: nil, symbol: "keyboard.fill") }
+      }
       SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
@@ -1323,6 +1459,9 @@ DispatchQueue.global(qos: .userInitiated).async {
       if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       let t = (req["text"] as? String) ?? ""
       SafetyController.shared.setBusy(true)
+      if let window, !t.isEmpty {
+        DispatchQueue.main.async { BackgroundCursor.shared.show(window, at: nil, symbol: "keyboard.fill") }
+      }
       let ok = window.map { typeBackground(t, window: $0) } ?? performTypeText(t)
       SafetyController.shared.setBusy(false)
       emitJSON(ok ? ["ok": true] : abortedResponse())
