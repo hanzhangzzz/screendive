@@ -52,6 +52,7 @@ function formatObservationSummary(obs: WindowObservation): string {
     `app: ${obs.bundleId} (pid=${obs.pid}, rev=${obs.revision})`,
     `windowRegion: [${obs.region.join(', ')}] | image: ${obs.imageSize[0]}x${obs.imageSize[1]} | frameDiff: ${obs.frameDiff}${obs.crop ? ` | magnifiedCrop: [${obs.crop.join(', ')}] (grid labels are original 0..1000 window coords)` : ' | grid: cyan 0..1000 ruler'}`,
   ]
+  if (obs.note) lines.push(`note: ${obs.note}`)
   if (obs.warning) lines.push(`warning: ${obs.warning}`)
   if (obs.axHints.length > 0) lines.push(`axHints: ${obs.axHints.slice(0, 25).join(' | ')}`)
   if (obs.menuShortcuts.length > 0) lines.push(`shortcuts: ${obs.menuShortcuts.slice(0, 20).join(', ')}`)
@@ -161,14 +162,16 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.tools.register(defineTool({
     name: 'screendive_observe',
-    description: 'Activate and capture a high-resolution (1440px) live window screenshot of a macOS application by bundleId with a built-in cyan 0..1000 coordinate ruler grid. Optionally pass `crop: [x1, y1, x2, y2]` (normalized 0..1000) for a 2x magnified close-up with original-window coordinates.',
+    description: 'Activate and capture a high-resolution (1440px) live window screenshot of a macOS application by bundleId (and optional `pid` when multiple instances share a bundleId) with a built-in cyan 0..1000 coordinate ruler grid. Optionally pass `crop: [x1, y1, x2, y2]` (normalized 0..1000) for a 2x magnified close-up with original-window coordinates.',
     parameters: {
-      bundleId: { type: 'string', required: true, description: 'Target macOS bundle identifier, e.g. com.apple.finder or com.microsoft.Excel.' },
+      bundleId: { type: 'string', required: true, description: 'Target macOS bundle identifier, e.g. com.apple.finder or com.google.Chrome.' },
+      pid: { type: 'number', description: 'Optional exact macOS process ID (PID) to disambiguate multiple running instances of the same bundleId.' },
       crop: {
         type: 'array',
         description: 'Optional [x1, y1, x2, y2] normalized 0..1000 sub-region for a 2x magnified close-up with original-window coordinates.',
         items: { type: 'number' },
       },
+      note: { type: 'string', description: 'Optional short checkpoint label echoed in observation metadata.' },
     },
     output: {
       schema: {
@@ -200,15 +203,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     timeoutMs,
     isConcurrencySafe: () => false,
     async execute(args, exec) {
-      const { bundleId, crop } = args as { bundleId: string; crop?: number[] }
+      const { bundleId, pid, crop, note } = args as { bundleId: string; pid?: number; crop?: number[]; note?: string }
       const validCrop =
         Array.isArray(crop) && crop.length === 4
           ? ([crop[0], crop[1], crop[2], crop[3]] as const)
           : undefined
       const obs = await engine.observe(bundleId, {
+        ...(pid !== undefined ? { pid } : {}),
         activate: !validCrop,
         fast: Boolean(validCrop),
         ...(validCrop ? { crop: validCrop } : {}),
+        ...(note ? { note } : {}),
         signal: exec.signal,
       })
       const shot = await saveJpegAttachment(obs)
@@ -227,7 +232,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     description: 'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app and return the updated 1440px cyan-grid screenshot. Supports compound `key` (optional x,y to click before pressing) and compound `type` (optional x,y,count,selectAll,submit).',
     parameters: {
       bundleId: { type: 'string', required: true, description: 'Target macOS application bundleId.' },
+      pid: { type: 'number', description: 'Optional exact macOS process ID (PID) to disambiguate multiple running instances of the same bundleId.' },
       expectedRevision: { type: 'number', description: 'Optional revision from latest observation to discard stale batches.' },
+      note: { type: 'string', description: 'Optional short checkpoint label echoed in post-action observation metadata.' },
       actions: {
         type: 'array',
         required: true,
@@ -316,11 +323,15 @@ export function apply(ctx: Context, config: Config = {}): void {
     async execute(args, exec) {
       const parsed = args as {
         bundleId: string
+        pid?: number
         expectedRevision?: number
+        note?: string
         actions: ScreendiveAction[]
       }
       const res = await engine.act(parsed.bundleId, parsed.actions, {
+        ...(parsed.pid !== undefined ? { pid: parsed.pid } : {}),
         expectedRevision: parsed.expectedRevision,
+        ...(parsed.note ? { note: parsed.note } : {}),
         signal: exec.signal,
       })
       const shot = await saveJpegAttachment(res.after)

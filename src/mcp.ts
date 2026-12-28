@@ -33,7 +33,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'screendive_observe',
     description:
-      'Activate and capture a high-resolution live window screenshot of a macOS application by bundleId with a built-in cyan 0..1000 coordinate ruler grid. Optionally pass `crop: [x1, y1, x2, y2]` (normalized 0..1000) for an instant 2x magnified close-up with original-window coordinate labels.',
+      'Activate and capture a high-resolution live window screenshot of a macOS application by bundleId (and optional `pid` when multiple instances of the same app are running) with a built-in cyan 0..1000 coordinate ruler grid. Optionally pass `crop: [x1, y1, x2, y2]` (normalized 0..1000) for an instant 2x magnified close-up with original-window coordinate labels.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -41,7 +41,12 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         bundleId: {
           type: 'string',
-          description: 'Target macOS bundleId, e.g. com.apple.finder or com.microsoft.Excel.',
+          description: 'Target macOS bundleId, e.g. com.apple.finder or com.google.Chrome.',
+        },
+        pid: {
+          type: 'integer',
+          description:
+            'Optional exact macOS process ID (PID) to disambiguate multiple running instances of the same bundleId (e.g. isolated browser profiles). Never falls back to another instance if this PID is absent.',
         },
         crop: {
           type: 'array',
@@ -50,22 +55,35 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           items: { type: 'number' },
           description: 'Optional [x1, y1, x2, y2] normalized 0..1000 sub-region for instant 2x high-res zoom.',
         },
+        note: {
+          type: 'string',
+          description: 'Optional short checkpoint label displayed in the HUD and echoed in observation metadata.',
+        },
       },
     },
   },
   {
     name: 'screendive_act',
     description:
-      'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app and return the updated 1440px cyan 0..1000 ruler-grid screenshot. Supports compound `key` (optional x,y to click before pressing), compound `type` (optional x,y,count,selectAll,submit; ASCII via keystrokes, non-ASCII/CJK via clipboard paste), and adaptive `scroll` (wheel lines if |dy|<=30, pixel deltas if |dy|>30). Coordinates use normalized 0..1000 values across the captured window, OR pass semantic `target` / `fromTarget`+`toTarget` for optional VLM grounding.',
+      'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app (by bundleId and optional exact `pid`) and return the updated 1440px cyan 0..1000 ruler-grid screenshot. Supports compound `key` (optional x,y to click before pressing), compound `type` (optional x,y,count,selectAll,submit; ASCII via keystrokes, non-ASCII/CJK via clipboard paste), and adaptive `scroll` (wheel lines if |dy|<=30, pixel deltas if |dy|>30). Coordinates use normalized 0..1000 values across the captured window, OR pass semantic `target` / `fromTarget`+`toTarget` for optional VLM grounding.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['bundleId', 'actions'],
       properties: {
         bundleId: { type: 'string', description: 'Target macOS application bundleId.' },
+        pid: {
+          type: 'integer',
+          description:
+            'Optional exact macOS process ID (PID) to disambiguate multiple running instances of the same bundleId. Never falls back to another instance.',
+        },
         expectedRevision: {
           type: 'number',
           description: 'Optional revision number from latest observation to prevent stale dispatch.',
+        },
+        note: {
+          type: 'string',
+          description: 'Optional short checkpoint label echoed in post-action observation metadata.',
         },
         actions: {
           type: 'array',
@@ -126,6 +144,7 @@ function formatObsText(obs: WindowObservation): string {
     `app: ${obs.bundleId} (pid=${obs.pid}, revision=${obs.revision})`,
     `windowRegion: [${obs.region.join(', ')}] | image: ${obs.imageSize[0]}x${obs.imageSize[1]} | frameDiff: ${obs.frameDiff}`,
   ]
+  if (obs.note) parts.push(`note: ${obs.note}`)
   if (obs.warning) parts.push(`warning: ${obs.warning}`)
   if (obs.axHints.length > 0) parts.push(`axHints: ${obs.axHints.slice(0, 25).join(' | ')}`)
   if (obs.menuShortcuts.length > 0) parts.push(`shortcuts: ${obs.menuShortcuts.slice(0, 20).join(', ')}`)
@@ -160,7 +179,7 @@ export class ScreendiveMcpServer {
               },
               serverInfo: {
                 name: 'screendive',
-                version: '0.1.0',
+                version: '0.1.6',
               },
             },
           }
@@ -231,13 +250,17 @@ export class ScreendiveMcpServer {
 
     if (toolName === 'screendive_observe') {
       const bundleId = String(args.bundleId ?? '')
+      const pid = typeof args.pid === 'number' ? args.pid : undefined
+      const note = typeof args.note === 'string' && args.note.trim() ? args.note.trim() : undefined
       const rawCrop = Array.isArray(args.crop) && args.crop.length === 4
         ? ([Number(args.crop[0]), Number(args.crop[1]), Number(args.crop[2]), Number(args.crop[3])] as const)
         : undefined
       const obs = await this.engine.observe(bundleId, {
+        ...(pid !== undefined ? { pid } : {}),
         activate: !rawCrop,
         fast: Boolean(rawCrop),
         ...(rawCrop ? { crop: rawCrop } : {}),
+        ...(note ? { note } : {}),
       })
       return {
         content: [
@@ -249,10 +272,16 @@ export class ScreendiveMcpServer {
 
     if (toolName === 'screendive_act') {
       const bundleId = String(args.bundleId ?? '')
+      const pid = typeof args.pid === 'number' ? args.pid : undefined
+      const note = typeof args.note === 'string' && args.note.trim() ? args.note.trim() : undefined
       const actions = (args.actions as ScreendiveAction[] | undefined) ?? []
       const expectedRevision =
         typeof args.expectedRevision === 'number' ? args.expectedRevision : undefined
-      const res = await this.engine.act(bundleId, actions, { expectedRevision })
+      const res = await this.engine.act(bundleId, actions, {
+        ...(pid !== undefined ? { pid } : {}),
+        expectedRevision,
+        ...(note ? { note } : {}),
+      })
       const text = [
         `turn #${res.actionTurn} executed: ${res.executed.map((e) => e.summary).join(' -> ')}`,
         `timing: exec=${res.executionMs}ms, grounding=${res.groundingLatencyMs}ms${res.groundingModel ? ` (${res.groundingModel})` : ''}`,

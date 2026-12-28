@@ -106,6 +106,18 @@ describe('ScreendiveEngine native macOS driver integration (non-intrusive)', () 
       await expect(
         engine.act('com.apple.finder', [{ type: 'wait', ms: 50 }], { expectedRevision: r0 }),
       ).rejects.toThrow(/Stale task revision/)
+
+      // Invalid or mismatched PID must reject cleanly without launching or falling back to another app
+      await expect(engine.observe('com.apple.finder', { pid: 0 })).rejects.toThrow(/Invalid pid/)
+      const finder = snap.apps.find((a) => a.bundleId === 'com.apple.finder')
+      if (finder) {
+        await expect(
+          engine.observe('com.google.Chrome', { pid: finder.pid, activate: false }),
+        ).rejects.toThrow(/pid_not_running_or_bundle_mismatch/)
+      }
+      await expect(
+        engine.observe('com.apple.finder', { pid: 999_999, activate: true }),
+      ).rejects.toThrow(/pid_not_running_or_bundle_mismatch/)
     } finally {
       await engine.dispose()
     }

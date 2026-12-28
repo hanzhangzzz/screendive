@@ -36,8 +36,12 @@ describe('ScreendiveMcpServer (single-package MCP entry)', () => {
       }
 
       expect(replies.length).toBe(4)
-      expect((replies[0].result as { serverInfo: { name: string } }).serverInfo.name).toBe('screendive')
-      expect((replies[1].result as { tools: unknown[] }).tools.length).toBe(MCP_TOOLS.length)
+      expect((replies[0].result as { serverInfo: { name: string; version: string } }).serverInfo.name).toBe('screendive')
+      expect((replies[0].result as { serverInfo: { version: string } }).serverInfo.version).toBe('0.1.6')
+      const listedTools = (replies[1].result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> }).tools
+      expect(listedTools.length).toBe(MCP_TOOLS.length)
+      expect(listedTools.find((t) => t.name === 'screendive_observe')?.inputSchema.properties).toHaveProperty('pid')
+      expect(listedTools.find((t) => t.name === 'screendive_act')?.inputSchema.properties).toHaveProperty('pid')
 
       const appsContent = (replies[2].result as { content: Array<{ text: string }> }).content[0].text
       const parsedApps = JSON.parse(appsContent) as { apps: unknown[]; revision: number }

@@ -42,6 +42,7 @@ export interface WindowObservation {
   readonly menuShortcuts: readonly string[]
   readonly jpegBase64: string
   readonly crop?: readonly [number, number, number, number]
+  readonly note?: string
   readonly warning?: string
 }
 
@@ -186,15 +187,20 @@ export class ScreendiveEngine {
   async observe(
     bundleId: string,
     options: {
+      pid?: number
       activate?: boolean
       fast?: boolean
       grid?: boolean
       crop?: readonly [number, number, number, number]
+      note?: string
       hud?: string
       signal?: AbortSignal
     } = {},
   ): Promise<WindowObservation> {
     this.access.assertAllowed(bundleId)
+    const targetPid = normalizePid(options.pid)
+    const targetKey = targetPid !== undefined ? `${bundleId}#${targetPid}` : bundleId
+    const targetLabel = targetPid !== undefined ? `${bundleId} pid=${targetPid}` : bundleId
     if (!options.fast) {
       await this.driver.request({ cmd: 'reset_abort' }, options.signal)
     }
@@ -204,24 +210,26 @@ export class ScreendiveEngine {
         {
           cmd: 'activate',
           bundleId,
-          launch: true,
+          ...(targetPid !== undefined ? { pid: targetPid } : {}),
+          launch: targetPid === undefined,
           ...(options.fast ? { fast: true } : {}),
-          hud: options.hud ?? `🟢 Screendive 观察窗口 (${bundleId})... [动鼠让权 · 双击Esc急停]`,
+          hud: options.hud ?? `🟢 Screendive 观察窗口 (${targetLabel}${options.note ? ` · ${options.note}` : ''})... [动鼠让权 · 双击Esc急停]`,
         },
         options.signal,
       )
       if (!actRes.ok) {
-        throw new Error(`Cannot activate "${bundleId}": ${String(actRes.error ?? 'unknown')}`)
+        throw new Error(`Cannot activate "${targetLabel}": ${String(actRes.error ?? 'unknown')}`)
       }
     }
 
-    const prevObs = this.lastCaptureByBundle.get(bundleId)
+    const prevObs = this.lastCaptureByBundle.get(targetKey)
     const isCropped = Boolean(options.crop && options.crop.length === 4)
     const includeAX = (!options.fast && !isCropped) || !prevObs
     const cap = await this.driver.request(
       {
         cmd: 'capture',
         bundleId,
+        ...(targetPid !== undefined ? { pid: targetPid } : {}),
         maxDimension: this.maxDimension,
         includeAX,
         grid: options.grid !== false,
@@ -231,7 +239,7 @@ export class ScreendiveEngine {
       options.signal,
     )
     if (!cap.ok) {
-      throw new Error(`Window capture failed for "${bundleId}": ${String(cap.error ?? 'unknown')}`)
+      throw new Error(`Window capture failed for "${targetLabel}": ${String(cap.error ?? 'unknown')}`)
     }
 
     const regionArr = cap.region as number[]
@@ -252,13 +260,14 @@ export class ScreendiveEngine {
         : (prevObs?.menuShortcuts ?? []),
       jpegBase64: String(cap.jpegBase64),
       ...(isCropped && options.crop ? { crop: options.crop } : {}),
+      ...(options.note ? { note: options.note } : {}),
     }
     if (!isCropped) {
-      this.lastCaptureByBundle.set(bundleId, obs)
+      this.lastCaptureByBundle.set(targetKey, obs)
       // Explicit observe() resets loop breaker so a standalone screenshot inspection never
       // poisons the next genuine coordinate action with frameDiff=0.
       if (!options.fast) {
-        this.loopBreaker.reset(bundleId)
+        this.loopBreaker.reset(targetKey)
       }
     }
     return obs
@@ -273,9 +282,12 @@ export class ScreendiveEngine {
   async act(
     bundleId: string,
     actions: readonly ScreendiveAction[],
-    options: { expectedRevision?: number; signal?: AbortSignal } = {},
+    options: { pid?: number; expectedRevision?: number; note?: string; signal?: AbortSignal } = {},
   ): Promise<ActBatchResult> {
     this.access.assertAllowed(bundleId)
+    const targetPid = normalizePid(options.pid)
+    const targetKey = targetPid !== undefined ? `${bundleId}#${targetPid}` : bundleId
+    const targetLabel = targetPid !== undefined ? `${bundleId} pid=${targetPid}` : bundleId
     if (actions.length === 0 || actions.length > 8) {
       throw new Error(`Screendive action batch must contain 1 to 8 actions (received ${actions.length}).`)
     }
@@ -294,16 +306,29 @@ export class ScreendiveEngine {
     )
 
     // Ensure we have a fresh window region (and fresh UN-GRIDDED screenshot whenever semantic grounding is used)
-    let baseObs = this.lastCaptureByBundle.get(bundleId)
+    let baseObs = this.lastCaptureByBundle.get(targetKey)
     if (!baseObs || needsGrounding) {
       baseObs = await this.observe(bundleId, {
+        ...(targetPid !== undefined ? { pid: targetPid } : {}),
         activate: true,
         grid: !needsGrounding,
-        hud: `🟢 Screendive 视觉定位中 (${bundleId})... [动鼠让权 · 双击Esc急停]`,
+        hud: `🟢 Screendive 视觉定位中 (${targetLabel})... [动鼠让权 · 双击Esc急停]`,
         signal: options.signal,
       })
     } else {
-      await this.driver.request({ cmd: 'activate', bundleId, launch: true, fast: true }, options.signal)
+      const actRes = await this.driver.request(
+        {
+          cmd: 'activate',
+          bundleId,
+          ...(targetPid !== undefined ? { pid: targetPid } : {}),
+          launch: targetPid === undefined,
+          fast: true,
+        },
+        options.signal,
+      )
+      if (!actRes.ok) {
+        throw new Error(`Cannot activate "${targetLabel}": ${String(actRes.error ?? 'unknown')}`)
+      }
     }
 
     // Collect all semantic targets in batch order for a single VLM round-trip
@@ -356,7 +381,7 @@ export class ScreendiveEngine {
           throw new Error('click action requires either "target" or both "x" and "y" (0..1000).')
         }
 
-        const loopCheck = this.loopBreaker.checkAndRecord(bundleId, baseObs.frameDiff, {
+        const loopCheck = this.loopBreaker.checkAndRecord(targetKey, baseObs.frameDiff, {
           kind: 'click',
           x: pt.x,
           y: pt.y,
@@ -399,7 +424,7 @@ export class ScreendiveEngine {
         else if (act.x2 !== undefined && act.y2 !== undefined) pTo = { x: act.x2, y: act.y2 }
         else throw new Error('drag action requires "toTarget" or ("x2", "y2").')
 
-        const dragLoop = this.loopBreaker.checkAndRecord(bundleId, baseObs.frameDiff, {
+        const dragLoop = this.loopBreaker.checkAndRecord(targetKey, baseObs.frameDiff, {
           kind: 'drag',
           x: pFrom.x,
           y: pFrom.y,
@@ -479,13 +504,14 @@ export class ScreendiveEngine {
             key: act.key,
             mods: act.mods ?? [],
             bundleId,
+            ...(targetPid !== undefined ? { pid: targetPid } : {}),
             background: Boolean(act.background),
             hud: stepHud,
           },
           options.signal,
         )
         this.assertDriverOk(res)
-        this.loopBreaker.reset(bundleId)
+        this.loopBreaker.reset(targetKey)
         const combo = [...(act.mods ?? []), act.key].join('+')
         executed.push({
           index: i,
@@ -508,7 +534,15 @@ export class ScreendiveEngine {
         }
         if (act.selectAll) {
           const selRes = await this.driver.request(
-            { cmd: 'key', key: 'a', mods: ['cmd'], bundleId, background: false, hud: stepHud },
+            {
+              cmd: 'key',
+              key: 'a',
+              mods: ['cmd'],
+              bundleId,
+              ...(targetPid !== undefined ? { pid: targetPid } : {}),
+              background: false,
+              hud: stepHud,
+            },
             options.signal,
           )
           this.assertDriverOk(selRes)
@@ -526,12 +560,20 @@ export class ScreendiveEngine {
         if (act.submit) {
           await sleep(70)
           const subRes = await this.driver.request(
-            { cmd: 'key', key: 'return', mods: [], bundleId, background: false, hud: stepHud },
+            {
+              cmd: 'key',
+              key: 'return',
+              mods: [],
+              bundleId,
+              ...(targetPid !== undefined ? { pid: targetPid } : {}),
+              background: false,
+              hud: stepHud,
+            },
             options.signal,
           )
           this.assertDriverOk(subRes)
         }
-        this.loopBreaker.reset(bundleId)
+        this.loopBreaker.reset(targetKey)
         executed.push({
           index: i,
           type: 'type',
@@ -543,16 +585,18 @@ export class ScreendiveEngine {
         const ms = Math.max(50, Math.min(10_000, Math.round(act.ms)))
         await this.driver.request({ cmd: 'status', text: stepHud }, options.signal)
         await sleep(ms)
-        this.loopBreaker.reset(bundleId)
+        this.loopBreaker.reset(targetKey)
         executed.push({ index: i, type: 'wait', summary: `wait(${ms}ms)` })
       }
     }
 
     const executionMs = Math.round(performance.now() - tExec0)
     const afterRaw = await this.observe(bundleId, {
+      ...(targetPid !== undefined ? { pid: targetPid } : {}),
       activate: false,
       fast: true,
-      hud: `🟢 Screendive 步骤已完成 (${bundleId})`,
+      ...(options.note ? { note: options.note } : {}),
+      hud: `🟢 Screendive 步骤已完成 (${targetLabel})`,
       signal: options.signal,
     })
 
@@ -593,6 +637,14 @@ export class ScreendiveEngine {
   async dispose(): Promise<void> {
     await this.driver.dispose()
   }
+}
+
+function normalizePid(pid?: number): number | undefined {
+  if (pid === undefined) return undefined
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new Error(`Invalid pid "${String(pid)}": pid must be a positive integer.`)
+  }
+  return pid
 }
 
 function sleep(ms: number): Promise<void> {

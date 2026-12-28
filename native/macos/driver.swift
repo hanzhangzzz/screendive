@@ -663,7 +663,18 @@ func performTypeText(_ text: String) -> Bool {
 // MARK: - App Discovery & Window Capture
 
 /// Always prefer `.regular` activationPolicy to avoid binding to background TrayHelper processes sharing the same bundleId.
-func findTargetApp(_ bundleId: String) -> NSRunningApplication? {
+/// When `pid` is specified, bind strictly to that exact process (verifying `bundleId` if non-empty) and never fall back to sibling instances.
+func findTargetApp(_ bundleId: String, pid: pid_t? = nil) -> NSRunningApplication? {
+  if let targetPid = pid, targetPid > 0 {
+    guard let app = NSRunningApplication(processIdentifier: targetPid),
+          !app.isTerminated else {
+      return nil
+    }
+    if !bundleId.isEmpty, app.bundleIdentifier != bundleId {
+      return nil
+    }
+    return app
+  }
   let matches = NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == bundleId }
   return matches.first(where: { $0.activationPolicy == .regular }) ?? matches.first
 }
@@ -892,14 +903,17 @@ func drawCoordinateGridOverlay(
 
 func captureAppRegion(
   bundleId: String,
+  targetPid: pid_t? = nil,
   maxDimension: Double,
   outPath: String?,
   includeAX: Bool = true,
   drawGrid: Bool = true,
   cropNorm: [Double]? = nil
 ) async -> [String: Any] {
-  guard let app = findTargetApp(bundleId) else {
-    return ["ok": false, "error": "app_not_running", "bundleId": bundleId]
+  guard let app = findTargetApp(bundleId, pid: targetPid) else {
+    var errResp: [String: Any] = ["ok": false, "error": targetPid != nil ? "pid_not_running_or_bundle_mismatch" : "app_not_running", "bundleId": bundleId]
+    if let p = targetPid { errResp["pid"] = p }
+    return errResp
   }
   let pid = app.processIdentifier
   let summary: (hints: [String], menuShortcuts: [String], windowFrames: [[Double]]) =
@@ -960,7 +974,8 @@ func captureAppRegion(
     cfg.showsCursor = false
 
     let rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-    let frameDiff = isCropped ? -1.0 : FrameDiffTracker.shared.computeAndStore(bundleId: bundleId, image: rawImg)
+    let frameKey = targetPid != nil ? "\(bundleId)#\(pid)" : bundleId
+    let frameDiff = isCropped ? -1.0 : FrameDiffTracker.shared.computeAndStore(bundleId: frameKey, image: rawImg)
     let outImg = drawGrid ? drawCoordinateGridOverlay(image: rawImg, nx1: nx1, ny1: ny1, nx2: nx2, ny2: ny2) : rawImg
 
     let data = NSMutableData()
@@ -1064,8 +1079,9 @@ DispatchQueue.global(qos: .userInitiated).async {
     case "activate":
       if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       let bid = (req["bundleId"] as? String) ?? ""
-      let launchIfNeeded = (req["launch"] as? Bool) ?? true
-      var target = findTargetApp(bid)
+      let reqPid = (req["pid"] as? NSNumber).map { pid_t($0.int32Value) }
+      let launchIfNeeded = reqPid == nil ? ((req["launch"] as? Bool) ?? true) : false
+      var target = findTargetApp(bid, pid: reqPid)
       if target == nil, launchIfNeeded, let appUrl = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
@@ -1079,11 +1095,19 @@ DispatchQueue.global(qos: .userInitiated).async {
         }
       }
       guard let app = target else {
-        emitJSON(["ok": false, "error": "app_not_found_or_not_running", "bundleId": bid])
+        var errResp: [String: Any] = [
+          "ok": false,
+          "error": reqPid != nil ? "pid_not_running_or_bundle_mismatch" : "app_not_found_or_not_running",
+          "bundleId": bid,
+        ]
+        if let p = reqPid { errResp["pid"] = p }
+        emitJSON(errResp)
         continue
       }
       if !app.isActive {
         app.activate()
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetAttributeValue(axApp, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         Thread.sleep(forTimeInterval: 0.22)
       }
       let fast = (req["fast"] as? Bool) ?? false
@@ -1109,6 +1133,7 @@ DispatchQueue.global(qos: .userInitiated).async {
 
     case "capture":
       let bid = (req["bundleId"] as? String) ?? ""
+      let reqPid = (req["pid"] as? NSNumber).map { pid_t($0.int32Value) }
       let maxDim = (req["maxDimension"] as? NSNumber)?.doubleValue ?? 1344.0
       let outPath = req["path"] as? String
       let includeAX = (req["includeAX"] as? Bool) ?? true
@@ -1122,6 +1147,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       Task {
         out = await captureAppRegion(
           bundleId: bid,
+          targetPid: reqPid,
           maxDimension: maxDim,
           outPath: outPath,
           includeAX: includeAX,
@@ -1190,9 +1216,14 @@ DispatchQueue.global(qos: .userInitiated).async {
       if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       let k = (req["key"] as? String) ?? ""
       let mods = (req["mods"] as? [String]) ?? []
+      let reqPid = (req["pid"] as? NSNumber).map { pid_t($0.int32Value) }
       var targetPid: pid_t? = nil
-      if let bid = req["bundleId"] as? String, !bid.isEmpty, (req["background"] as? Bool) == true {
-        targetPid = findTargetApp(bid)?.processIdentifier
+      if (req["background"] as? Bool) == true {
+        if let explicitPid = reqPid {
+          targetPid = findTargetApp((req["bundleId"] as? String) ?? "", pid: explicitPid)?.processIdentifier
+        } else if let bid = req["bundleId"] as? String, !bid.isEmpty {
+          targetPid = findTargetApp(bid)?.processIdentifier
+        }
       }
       SafetyController.shared.setBusy(true)
       let ok = performKey(k, mods: mods, pid: targetPid)
