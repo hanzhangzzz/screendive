@@ -178,13 +178,21 @@ export class ScreendiveEngine {
     }
   }
 
-  /** Immediately bump revision, clear abort latch if requested later, and hide/mark stopped. */
+  private checkRevision(startRev: number): void {
+    if (this.revision !== startRev) {
+      throw new Error('Task stopped or superseded mid-batch; remaining actions discarded.')
+    }
+  }
+
+  /** Invalidate pending work before requesting the driver's transient stop indicator. */
   async stop(reason = 'Stopped by user/agent'): Promise<{ revision: number }> {
     this.revision += 1
     this.actionTurnCount = 0
     this.loopBreaker.reset()
+    this.lastCaptureByBundle.clear()
     await this.driver.request({
       cmd: this.background ? 'hide_hud' : 'status',
+      stopped: true,
       text: `⏹ Screendive 已停止: ${reason}`,
     }).catch(() => undefined)
     return { revision: this.revision }
@@ -204,11 +212,13 @@ export class ScreendiveEngine {
     } = {},
   ): Promise<WindowObservation> {
     this.access.assertAllowed(bundleId)
+    const startRev = this.revision
     const targetPid = normalizePid(options.pid)
     const targetKey = targetPid !== undefined ? `${bundleId}#${targetPid}` : bundleId
     const targetLabel = targetPid !== undefined ? `${bundleId} pid=${targetPid}` : bundleId
     if (!options.fast) {
       await this.driver.request({ cmd: 'reset_abort' }, options.signal)
+      this.checkRevision(startRev)
     }
 
     if (!this.background && options.activate !== false) {
@@ -223,6 +233,7 @@ export class ScreendiveEngine {
         },
         options.signal,
       )
+      this.checkRevision(startRev)
       if (!actRes.ok) {
         throw new Error(`Cannot activate "${targetLabel}": ${String(actRes.error ?? 'unknown')}`)
       }
@@ -245,6 +256,7 @@ export class ScreendiveEngine {
       },
       options.signal,
     )
+    this.checkRevision(startRev)
     if (!cap.ok) {
       throw new Error(`Window capture failed for "${targetLabel}": ${String(cap.error ?? 'unknown')}`)
     }
@@ -334,6 +346,7 @@ export class ScreendiveEngine {
         },
         options.signal,
       )
+      this.checkRevision(startRev)
       if (!actRes.ok) {
         throw new Error(`Cannot activate "${targetLabel}": ${String(actRes.error ?? 'unknown')}`)
       }
@@ -368,10 +381,12 @@ export class ScreendiveEngine {
     ]
 
     // Bind every sub-action, including compound key/type, to the exact captured window.
-    const input = (payload: Record<string, unknown>, signal?: AbortSignal) =>
-      this.driver.request(this.background
+    const input = (payload: Record<string, unknown>, signal?: AbortSignal) => {
+      this.checkRevision(startRev)
+      return this.driver.request(this.background
         ? { ...payload, bundleId, pid: baseObs.pid, windowId: baseObs.windowId, region: baseObs.region }
         : payload, signal)
+    }
 
     let gCursor = 0
     const executed: ExecutedActionRecord[] = []
@@ -379,9 +394,7 @@ export class ScreendiveEngine {
     const tExec0 = performance.now()
 
     for (let i = 0; i < actions.length; i++) {
-      if (this.revision !== startRev) {
-        throw new Error('Task stopped or superseded mid-batch; remaining actions discarded.')
-      }
+      this.checkRevision(startRev)
       const act = actions[i]
       const stepHud = `🟢 步骤 ${i + 1}/${actions.length} | ${act.note ?? act.type}  [动鼠暂停 · 双击Esc急停]`
 
@@ -604,6 +617,7 @@ export class ScreendiveEngine {
       }
     }
 
+    this.checkRevision(startRev)
     const executionMs = Math.round(performance.now() - tExec0)
     const afterRaw = await this.observe(bundleId, {
       ...(targetPid !== undefined ? { pid: targetPid } : {}),
