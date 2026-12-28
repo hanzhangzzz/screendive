@@ -270,9 +270,25 @@ final class BackgroundCursor: NSView {
     arrow.close()
     arrow.lineJoinStyle = .round
     let badge = NSBezierPath(ovalIn: NSRect(x: 44, y: 42, width: 21, height: 21))
+    // Blur behind the silhouette so the white edge and pointer tip stay sharp.
+    NSGraphicsContext.saveGraphicsState()
+    let glow = NSShadow()
+    glow.shadowColor = NSColor(srgbRed: 0, green: 0.86, blue: 0.77, alpha: 0.9)
+    glow.shadowOffset = .zero
+    glow.shadowBlurRadius = 7
+    glow.set()
+    ink.setFill()
+    for shape in [arrow, badge] {
+      shape.lineWidth = 5
+      ink.withAlphaComponent(0.55).setStroke()
+      shape.fill()
+      shape.stroke()
+    }
+    NSGraphicsContext.restoreGraphicsState()
+
     NSGraphicsContext.saveGraphicsState()
     let shadow = NSShadow()
-    shadow.shadowColor = NSColor.black.withAlphaComponent(0.4)
+    shadow.shadowColor = NSColor.black.withAlphaComponent(0.26)
     shadow.shadowOffset = NSSize(width: 0, height: -1)
     shadow.shadowBlurRadius = 3
     shadow.set()
@@ -283,7 +299,9 @@ final class BackgroundCursor: NSView {
     }
     NSGraphicsContext.restoreGraphicsState()
     ink.setFill()
-    arrow.fill()
+    let highlight = NSColor(srgbRed: 0.02, green: 0.76, blue: 0.66, alpha: 1)
+    let deepTeal = NSColor(srgbRed: 0, green: 0.39, blue: 0.41, alpha: 1)
+    NSGradient(starting: highlight, ending: deepTeal)?.draw(in: arrow, angle: 60)
     badge.fill()
     let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .bold)
       .applying(.init(paletteColors: [.white]))
