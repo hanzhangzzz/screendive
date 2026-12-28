@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -837,16 +838,37 @@ func typeAsciiChar(_ ch: Character, src: CGEventSource?) -> Bool {
   return true
 }
 
+/// Check whether the current macOS keyboard input source is ASCII-capable (e.g. ABC/U.S.).
+/// CJK IMEs (Pinyin, WeType, etc.) report `false` and intercept raw CGEvent keycodes
+/// (turning `.` into `。` or capturing ASCII letters into candidate popups).
+func isCurrentInputSourceAsciiCapable() -> Bool {
+  var isAscii = true
+  let check = {
+    if let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+       let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsASCIICapable) {
+      isAscii = CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
+    }
+  }
+  if Thread.isMainThread {
+    check()
+  } else {
+    DispatchQueue.main.sync { check() }
+  }
+  return isAscii
+}
+
 /// Native UTF-8 text entry:
-/// - Pure ASCII text uses real virtual-key CGEvents so numeric spinboxes, QtQuick fields,
-///   and system dialogs that ignore Cmd+V accept values (like `-3.0`, `0.8`) reliably.
-/// - Non-ASCII (Chinese/CJK/Unicode) uses clipboard paste (Cmd+V, preserving prior clipboard string).
+/// - Pure ASCII text under an ASCII-capable keyboard uses real virtual-key CGEvents so numeric
+///   spinboxes, QtQuick fields, and system dialogs that ignore Cmd+V accept values reliably.
+/// - Non-ASCII text OR any text when a non-ASCII IME (e.g. Chinese Pinyin / WeType) is active
+///   uses clipboard paste (Cmd+V, preserving prior clipboard string) so the IME never converts
+///   `.` -> `。` or hijacks ASCII keystrokes into a composition window.
 func performTypeText(_ text: String) -> Bool {
   guard SafetyController.shared.waitReady() else { return false }
   if text.isEmpty { return true }
 
   let hasNonAscii = text.unicodeScalars.contains { !$0.isASCII }
-  if hasNonAscii {
+  if hasNonAscii || !isCurrentInputSourceAsciiCapable() {
     var prevString: String?
     var writtenCount: Int = -1
     DispatchQueue.main.sync {
