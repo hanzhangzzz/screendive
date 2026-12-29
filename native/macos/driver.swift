@@ -1223,7 +1223,19 @@ func captureAppRegion(
     cfg.scalesToFit = true
     cfg.showsCursor = false
 
-    let rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    let rawImg: CGImage
+    do {
+      rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    } catch let error as NSError where backgroundMode && error.domain == SCStreamErrorDomain && error.code == -3811 {
+      // A desktop-independent stream can fail even while the window is visible.
+      // Use the same window ID exclusively, never the desktop or another instance.
+      guard disp.frame.contains(mainWin.frame), mainWin.isOnScreen,
+            mainWin.owningApplication?.processID == pid else { throw error }
+      let isolated = SCContentFilter(display: disp, including: [mainWin])
+      cfg.sourceRect = subRect.offsetBy(dx: -disp.frame.minX, dy: -disp.frame.minY)
+      if #available(macOS 14.2, *) { cfg.includeChildWindows = false }
+      rawImg = try await SCScreenshotManager.captureImage(contentFilter: isolated, configuration: cfg)
+    }
     let frameKey = backgroundMode ? "\(pid)#\(mainWin.windowID)" : (targetPid != nil ? "\(bundleId)#\(pid)" : bundleId)
     let frameDiff = isCropped ? -1.0 : FrameDiffTracker.shared.computeAndStore(bundleId: frameKey, image: rawImg)
     let outImg = drawGrid ? drawCoordinateGridOverlay(image: rawImg, nx1: nx1, ny1: ny1, nx2: nx2, ny2: ny2) : rawImg
