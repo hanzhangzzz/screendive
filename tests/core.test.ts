@@ -152,6 +152,21 @@ describe('background mode', () => {
     }
   })
 
+  it('cooperative mode refuses input without a fresh observation, even on startup', async () => {
+    const env = { ...process.env, SCREENDIVE_COOPERATIVE: '1' }
+    const proc = spawn(resolveDefaultMacOSBinary(), ['--background'], { env })
+    try {
+      const reply = once(proc.stdout, 'data')
+      proc.stdin.write(JSON.stringify({ cmd: 'background', action: 'click', pid: -1 }) + '\n')
+      const [line] = await reply
+      expect(JSON.parse(line.toString())).toMatchObject({ ok: false, error: 'human_input_before_dispatch_reobserve' })
+    } finally {
+      const exit = once(proc, 'exit')
+      proc.stdin.end()
+      await exit
+    }
+  })
+
   it('rejects activation and unbound input in the native helper', async () => {
     const driver = new MacOSDriver(undefined, true)
     try {

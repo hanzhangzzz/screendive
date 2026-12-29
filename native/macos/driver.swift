@@ -8,6 +8,9 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 let backgroundMode = CommandLine.arguments.contains("--background")
+// Opt-in for a visible, PID-bound workflow. Focus is not evidence of human input.
+let cooperative = backgroundMode && ProcessInfo.processInfo.environment["SCREENDIVE_COOPERATIVE"] == "1"
+let focusWhenIdle = cooperative && ProcessInfo.processInfo.environment["SCREENDIVE_FOCUS_ON_IDLE"] == "1"
 let MAGIC_TAG: Int64 = 0x5344_4956  // "SDIV"
 
 final class SafetyController {
@@ -20,6 +23,32 @@ final class SafetyController {
   private var lastEscTime: CFAbsoluteTime = 0
   private var lastHumanPt: CGPoint?
   var eventTap: CFMachPort?
+  private var lastActivity = ProcessInfo.processInfo.systemUptime
+  private var activityGeneration: UInt64 = 0
+  private var heldKeys = 0
+  private var heldButtons = 0
+
+  // Retain only activity timing and counts. Never store input text or key codes.
+  func activity(_ type: CGEventType, repeating: Bool) {
+    lock.lock(); defer { lock.unlock() }
+    switch type {
+    case .keyDown where !repeating: heldKeys += 1
+    case .keyUp: heldKeys = max(0, heldKeys - 1)
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown: heldButtons += 1
+    case .leftMouseUp, .rightMouseUp, .otherMouseUp: heldButtons = max(0, heldButtons - 1)
+    default: break
+    }
+    lastActivity = ProcessInfo.processInfo.systemUptime
+    activityGeneration &+= 1
+  }
+
+  var activityState: (epoch: UInt64, quiet: Bool, monitored: Bool) {
+    let monitored = eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+    let mods = CGEventSource.flagsState(.hidSystemState).intersection([.maskCommand,.maskControl,.maskShift,.maskAlternate])
+    lock.lock(); defer { lock.unlock() }
+    return (activityGeneration, monitored && !_aborted && heldKeys == 0 && heldButtons == 0 &&
+            mods.isEmpty && ProcessInfo.processInfo.systemUptime - lastActivity >= 3, monitored)
+  }
 
   func setBusy(_ busy: Bool) {
     lock.lock()
@@ -140,11 +169,17 @@ final class SafetyController {
   }
 
   func startEventTap() {
-    let mask: CGEventMask =
+    var mask: CGEventMask =
       (1 << CGEventType.keyDown.rawValue)
       | (1 << CGEventType.mouseMoved.rawValue)
       | (1 << CGEventType.leftMouseDragged.rawValue)
 
+    if cooperative {
+      for kind: CGEventType in [.keyUp,.flagsChanged,.scrollWheel,.rightMouseDragged,.otherMouseDragged,
+                                .leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp] {
+        mask |= 1 << kind.rawValue
+      }
+    }
     let cb: CGEventTapCallBack = { _, type, event, _ in
       if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let tap = SafetyController.shared.eventTap {
@@ -154,6 +189,9 @@ final class SafetyController {
       }
       if event.getIntegerValueField(.eventSourceUserData) == MAGIC_TAG {
         return Unmanaged.passUnretained(event)
+      }
+      if cooperative {
+        SafetyController.shared.activity(type, repeating: type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
       }
       if type == .keyDown {
         if event.getIntegerValueField(.keyboardEventKeycode) == 53
@@ -481,7 +519,7 @@ struct BackgroundWindow {
   init?(_ req: [String: Any]) {
     guard let pid = req["pid"] as? Int32, pid > 0,
           let bid = req["bundleId"] as? String, !bid.isEmpty,
-          let app = findTargetApp(bid, pid: pid), !app.isActive,
+          let app = findTargetApp(bid, pid: pid), cooperative || !app.isActive,
           let id = req["windowId"] as? UInt32,
           let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
           let window = windows.first, window[kCGWindowOwnerPID as String] as? Int32 == pid,
@@ -925,7 +963,8 @@ func findTargetApp(_ bundleId: String, pid: pid_t? = nil) -> NSRunningApplicatio
 }
 
 func listRegularApps() -> [[String: Any]] {
-  NSWorkspace.shared.runningApplications
+  let state = SafetyController.shared.activityState
+  return NSWorkspace.shared.runningApplications
     .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
     .map {
       [
@@ -933,6 +972,11 @@ func listRegularApps() -> [[String: Any]] {
         "name": $0.localizedName ?? "",
         "pid": $0.processIdentifier,
         "isActive": $0.isActive,
+        "cooperative": cooperative,
+        "inputMonitored": cooperative && state.monitored,
+        "inputQuiet": cooperative && state.quiet,
+        "inputEpoch": cooperative ? state.epoch : 0,
+        "inputAborted": cooperative && SafetyController.shared.aborted,
       ]
     }
 }
@@ -1296,6 +1340,7 @@ DispatchQueue.global(qos: .userInitiated).async {
   setvbuf(stdin, nil, _IONBF, 0)
   var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
   var stopped = false
+  var observedEpoch: UInt64?
   while true {
     let ready = poll(&input, 1, stopped ? 1500 : 60000)
     if ready < 0 && errno == EINTR { continue }
@@ -1320,12 +1365,24 @@ DispatchQueue.global(qos: .userInitiated).async {
       }
       cmd = action
       if ["click", "drag", "scroll", "key", "type"].contains(cmd) {
+        if cooperative {
+          let state = SafetyController.shared.activityState
+          if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+          guard state.quiet, observedEpoch == state.epoch else {
+            emitJSON(["ok":false, "error":"human_input_before_dispatch_reobserve"])
+            continue
+          }
+        }
         guard setWindowLocation != nil else {
           emitJSON(["ok": false, "error": "background_input_unsupported_on_this_macos"])
           continue
         }
         guard let target = BackgroundWindow(req) else {
           emitJSON(["ok": false, "error": "background_target_active_or_changed_reobserve"])
+          continue
+        }
+        if focusWhenIdle, NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid {
+          emitJSON(["ok":false,"error":"cooperative_focus_changed_reobserve"])
           continue
         }
         window = target
@@ -1345,6 +1402,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       ])
 
     case "reset_abort":
+      if cooperative && SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       SafetyController.shared.resetAbort()
       if let t = req["hud"] as? String {
         HUD.shared.show(t, saveActive: true)
@@ -1439,6 +1497,14 @@ DispatchQueue.global(qos: .userInitiated).async {
       if let rawCrop = req["crop"] as? [NSNumber], rawCrop.count == 4 {
         cropNorm = rawCrop.map { $0.doubleValue }
       }
+      // Acquire focus only before an observation. Never activate between a
+      // verified frame and its action, or switch a user who is still working.
+      if focusWhenIdle, let id = reqPid, !bid.isEmpty, let app = findTargetApp(bid, pid: id),
+         !app.isActive, SafetyController.shared.activityState.quiet {
+        app.activate()
+        Thread.sleep(forTimeInterval: 0.25)
+      }
+      let epoch = SafetyController.shared.activityState.epoch
       let sem = DispatchSemaphore(value: 0)
       var out: [String: Any] = [:]
       Task {
@@ -1454,6 +1520,7 @@ DispatchQueue.global(qos: .userInitiated).async {
         sem.signal()
       }
       sem.wait()
+      observedEpoch = (out["ok"] as? Bool == true) ? epoch : nil
       emitJSON(out)
 
     case "move":
