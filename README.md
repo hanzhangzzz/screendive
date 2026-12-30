@@ -97,6 +97,12 @@ Foreground control remains the default. From a build of this checkout, start the
 - Input stops if the target is active, missing or has moved or resized. Observe again after a window change. The driver never retries with global input.
 - Check the returned screenshot. Apps can ignore inactive-window events, reject Unicode input or bring themselves forward. Click the text field before typing. Background input uses an undocumented macOS window-coordinate API and fails closed if unavailable. The benchmarks above use foreground mode.
 
+### Cooperative interaction in a visible window
+
+Set `SCREENDIVE_COOPERATIVE=1` with `--background` for a client that handles user activity. The selected app may be frontmost. The native helper reports `inputMonitored`, `inputEpoch`, `inputQuiet` and `inputAborted` on app entries. It ignores its tagged input, records no keystroke contents, and requires three seconds without mouse, wheel or keyboard activity before a new input. A fresh observation is required after human input. Clients must revalidate the page and control before resuming. Only `human_input_before_dispatch_reobserve` explicitly certifies that the rejected action was not started. Never replay an uncertain submission. Double Escape stops input for the session.
+
+Set `SCREENDIVE_FOCUS_ON_IDLE=1` as well to allow the visible app to come forward before an observation following the quiet period. The driver still checks the captured process, window and bounds. Set `SCREENDIVE_PERSISTENT_CURSOR=1` to keep the non-activating virtual cursor visible on the observed background window until stop/quit, and `SCREENDIVE_FOCUS_FOR_TYPE=1` to borrow focus only during text typing and immediately restore the previous frontmost app. All cooperative options default to off.
+
 ## Optional: Semantic VLM Grounding
 
 Screendive works out of the box using normalized `0..1000` coordinates overlaid onto every capture (`<5ms` local CoreGraphics grid). To unlock single-roundtrip semantic `target` grounding (~5px median accuracy on dense 24×24 icons), point it at any OpenAI-compatible VLM endpoint (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`):

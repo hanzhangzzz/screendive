@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -7,6 +8,11 @@ import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 let backgroundMode = CommandLine.arguments.contains("--background")
+// Opt-in for a visible, PID-bound workflow. Focus is not evidence of human input.
+let cooperative = backgroundMode && ProcessInfo.processInfo.environment["SCREENDIVE_COOPERATIVE"] == "1"
+let focusWhenIdle = cooperative && ProcessInfo.processInfo.environment["SCREENDIVE_FOCUS_ON_IDLE"] == "1"
+let focusForType = cooperative && ProcessInfo.processInfo.environment["SCREENDIVE_FOCUS_FOR_TYPE"] == "1"
+let persistentCursor = backgroundMode && ProcessInfo.processInfo.environment["SCREENDIVE_PERSISTENT_CURSOR"] == "1"
 let MAGIC_TAG: Int64 = 0x5344_4956  // "SDIV"
 
 final class SafetyController {
@@ -19,6 +25,32 @@ final class SafetyController {
   private var lastEscTime: CFAbsoluteTime = 0
   private var lastHumanPt: CGPoint?
   var eventTap: CFMachPort?
+  private var lastActivity = ProcessInfo.processInfo.systemUptime
+  private var activityGeneration: UInt64 = 0
+  private var heldKeys = 0
+  private var heldButtons = 0
+
+  // Retain only activity timing and counts. Never store input text or key codes.
+  func activity(_ type: CGEventType, repeating: Bool) {
+    lock.lock(); defer { lock.unlock() }
+    switch type {
+    case .keyDown where !repeating: heldKeys += 1
+    case .keyUp: heldKeys = max(0, heldKeys - 1)
+    case .leftMouseDown, .rightMouseDown, .otherMouseDown: heldButtons += 1
+    case .leftMouseUp, .rightMouseUp, .otherMouseUp: heldButtons = max(0, heldButtons - 1)
+    default: break
+    }
+    lastActivity = ProcessInfo.processInfo.systemUptime
+    activityGeneration &+= 1
+  }
+
+  var activityState: (epoch: UInt64, quiet: Bool, monitored: Bool) {
+    let monitored = eventTap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false
+    let mods = CGEventSource.flagsState(.hidSystemState).intersection([.maskCommand,.maskControl,.maskShift,.maskAlternate])
+    lock.lock(); defer { lock.unlock() }
+    return (activityGeneration, monitored && !_aborted && heldKeys == 0 && heldButtons == 0 &&
+            mods.isEmpty && ProcessInfo.processInfo.systemUptime - lastActivity >= 3, monitored)
+  }
 
   func setBusy(_ busy: Bool) {
     lock.lock()
@@ -139,11 +171,17 @@ final class SafetyController {
   }
 
   func startEventTap() {
-    let mask: CGEventMask =
+    var mask: CGEventMask =
       (1 << CGEventType.keyDown.rawValue)
       | (1 << CGEventType.mouseMoved.rawValue)
       | (1 << CGEventType.leftMouseDragged.rawValue)
 
+    if cooperative {
+      for kind: CGEventType in [.keyUp,.flagsChanged,.scrollWheel,.rightMouseDragged,.otherMouseDragged,
+                                .leftMouseDown,.leftMouseUp,.rightMouseDown,.rightMouseUp,.otherMouseDown,.otherMouseUp] {
+        mask |= 1 << kind.rawValue
+      }
+    }
     let cb: CGEventTapCallBack = { _, type, event, _ in
       if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         if let tap = SafetyController.shared.eventTap {
@@ -153,6 +191,9 @@ final class SafetyController {
       }
       if event.getIntegerValueField(.eventSourceUserData) == MAGIC_TAG {
         return Unmanaged.passUnretained(event)
+      }
+      if cooperative {
+        SafetyController.shared.activity(type, repeating: type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
       }
       if type == .keyDown {
         if event.getIntegerValueField(.keyboardEventKeycode) == 53
@@ -191,6 +232,7 @@ final class BackgroundCursor: NSView {
   private var lastPoint: CGPoint?
   private var pulseStart: TimeInterval = 0
   private var lastUpdate: TimeInterval = 0
+  private var lastLivenessCheck: TimeInterval = 0
   private var timer: Timer?
   private var symbol = "sparkles"
 
@@ -210,13 +252,21 @@ final class BackgroundCursor: NSView {
   }()
 
   func show(_ target: BackgroundWindow, at point: CGPoint?, symbol: String, pulse: Bool = false) {
+    showWindow(id: target.id, frame: target.frame, at: point, symbol: symbol, pulse: pulse)
+  }
+
+  func showWindow(id: CGWindowID, frame: CGRect, at point: CGPoint?, symbol: String, pulse: Bool = false) {
     guard !SafetyController.shared.aborted, let primary = NSScreen.screens.first else { return }
-    if lastWindow != target.id { lastPoint = nil }
-    lastWindow = target.id
+    if lastWindow != id { lastPoint = nil }
+    lastWindow = id
     if let point { lastPoint = point }
-    // Keyboard events carry the user's physical pointer location. Never follow it.
-    let pos = lastPoint ?? CGPoint(x: target.frame.midX, y: target.frame.minY + 16)
+    // Keyboard/observe events carry the user's physical pointer location. Never follow it.
+    let fallback = persistentCursor
+      ? CGPoint(x: max(frame.minX + 48, frame.maxX - 96), y: min(frame.maxY - 48, frame.minY + 96))
+      : CGPoint(x: frame.midX, y: frame.minY + 16)
+    let pos = lastPoint ?? fallback
     lastUpdate = ProcessInfo.processInfo.systemUptime
+    lastLivenessCheck = lastUpdate
     if pulse { pulseStart = lastUpdate } else if point != nil { pulseStart = 0 }
     self.symbol = symbol
     overlay.setFrameOrigin(NSPoint(x: pos.x - tip.x, y: primary.frame.maxY - pos.y - bounds.height + tip.y))
@@ -226,6 +276,22 @@ final class BackgroundCursor: NSView {
     if timer == nil {
       timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
         let now = ProcessInfo.processInfo.systemUptime
+        if SafetyController.shared.aborted { self.hide(); return }
+        if persistentCursor {
+          if self.pulseStart > 0 {
+            self.needsDisplay = true
+            if now - self.pulseStart >= 0.4 { self.pulseStart = 0 }
+          } else if now - self.lastLivenessCheck >= 1.0 {
+            self.lastLivenessCheck = now
+            if let winId = self.lastWindow {
+              let infos = CGWindowListCopyWindowInfo(.optionIncludingWindow, winId) as? [[String: Any]]
+              if infos?.first?[kCGWindowIsOnscreen as String] as? Bool != true {
+                self.hide(); return
+              }
+            }
+          }
+          return
+        }
         let elapsed = now - self.lastUpdate
         if elapsed >= 1.25 { self.hide(); return }
         if elapsed > 1 { self.overlay.alphaValue = (1.25 - elapsed) * 4 }
@@ -480,7 +546,7 @@ struct BackgroundWindow {
   init?(_ req: [String: Any]) {
     guard let pid = req["pid"] as? Int32, pid > 0,
           let bid = req["bundleId"] as? String, !bid.isEmpty,
-          let app = findTargetApp(bid, pid: pid), !app.isActive,
+          let app = findTargetApp(bid, pid: pid), cooperative || !app.isActive,
           let id = req["windowId"] as? UInt32,
           let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
           let window = windows.first, window[kCGWindowOwnerPID as String] as? Int32 == pid,
@@ -837,16 +903,37 @@ func typeAsciiChar(_ ch: Character, src: CGEventSource?) -> Bool {
   return true
 }
 
+/// Check whether the current macOS keyboard input source is ASCII-capable (e.g. ABC/U.S.).
+/// CJK IMEs (Pinyin, WeType, etc.) report `false` and intercept raw CGEvent keycodes
+/// (turning `.` into `。` or capturing ASCII letters into candidate popups).
+func isCurrentInputSourceAsciiCapable() -> Bool {
+  var isAscii = true
+  let check = {
+    if let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+       let ptr = TISGetInputSourceProperty(src, kTISPropertyInputSourceIsASCIICapable) {
+      isAscii = CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
+    }
+  }
+  if Thread.isMainThread {
+    check()
+  } else {
+    DispatchQueue.main.sync { check() }
+  }
+  return isAscii
+}
+
 /// Native UTF-8 text entry:
-/// - Pure ASCII text uses real virtual-key CGEvents so numeric spinboxes, QtQuick fields,
-///   and system dialogs that ignore Cmd+V accept values (like `-3.0`, `0.8`) reliably.
-/// - Non-ASCII (Chinese/CJK/Unicode) uses clipboard paste (Cmd+V, preserving prior clipboard string).
+/// - Pure ASCII text under an ASCII-capable keyboard uses real virtual-key CGEvents so numeric
+///   spinboxes, QtQuick fields, and system dialogs that ignore Cmd+V accept values reliably.
+/// - Non-ASCII text OR any text when a non-ASCII IME (e.g. Chinese Pinyin / WeType) is active
+///   uses clipboard paste (Cmd+V, preserving prior clipboard string) so the IME never converts
+///   `.` -> `。` or hijacks ASCII keystrokes into a composition window.
 func performTypeText(_ text: String) -> Bool {
   guard SafetyController.shared.waitReady() else { return false }
   if text.isEmpty { return true }
 
   let hasNonAscii = text.unicodeScalars.contains { !$0.isASCII }
-  if hasNonAscii {
+  if hasNonAscii || !isCurrentInputSourceAsciiCapable() {
     var prevString: String?
     var writtenCount: Int = -1
     DispatchQueue.main.sync {
@@ -903,7 +990,8 @@ func findTargetApp(_ bundleId: String, pid: pid_t? = nil) -> NSRunningApplicatio
 }
 
 func listRegularApps() -> [[String: Any]] {
-  NSWorkspace.shared.runningApplications
+  let state = SafetyController.shared.activityState
+  return NSWorkspace.shared.runningApplications
     .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != nil }
     .map {
       [
@@ -911,6 +999,11 @@ func listRegularApps() -> [[String: Any]] {
         "name": $0.localizedName ?? "",
         "pid": $0.processIdentifier,
         "isActive": $0.isActive,
+        "cooperative": cooperative,
+        "inputMonitored": cooperative && state.monitored,
+        "inputQuiet": cooperative && state.quiet,
+        "inputEpoch": cooperative ? state.epoch : 0,
+        "inputAborted": cooperative && SafetyController.shared.aborted,
       ]
     }
 }
@@ -1201,7 +1294,19 @@ func captureAppRegion(
     cfg.scalesToFit = true
     cfg.showsCursor = false
 
-    let rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    let rawImg: CGImage
+    do {
+      rawImg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    } catch let error as NSError where backgroundMode && error.domain == SCStreamErrorDomain && error.code == -3811 {
+      // A desktop-independent stream can fail even while the window is visible.
+      // Use the same window ID exclusively, never the desktop or another instance.
+      guard disp.frame.contains(mainWin.frame), mainWin.isOnScreen,
+            mainWin.owningApplication?.processID == pid else { throw error }
+      let isolated = SCContentFilter(display: disp, including: [mainWin])
+      cfg.sourceRect = subRect.offsetBy(dx: -disp.frame.minX, dy: -disp.frame.minY)
+      if #available(macOS 14.2, *) { cfg.includeChildWindows = false }
+      rawImg = try await SCScreenshotManager.captureImage(contentFilter: isolated, configuration: cfg)
+    }
     let frameKey = backgroundMode ? "\(pid)#\(mainWin.windowID)" : (targetPid != nil ? "\(bundleId)#\(pid)" : bundleId)
     let frameDiff = isCropped ? -1.0 : FrameDiffTracker.shared.computeAndStore(bundleId: frameKey, image: rawImg)
     let outImg = drawGrid ? drawCoordinateGridOverlay(image: rawImg, nx1: nx1, ny1: ny1, nx2: nx2, ny2: ny2) : rawImg
@@ -1230,7 +1335,16 @@ func captureAppRegion(
       "menuShortcuts": summary.menuShortcuts,
       "jpegBase64": (data as Data).base64EncodedString(),
     ]
-    if backgroundMode { resp["windowId"] = mainWin.windowID }
+    if backgroundMode {
+      let winId = mainWin.windowID
+      let winFrame = mainWin.frame
+      resp["windowId"] = winId
+      if persistentCursor {
+        DispatchQueue.main.async {
+          BackgroundCursor.shared.showWindow(id: winId, frame: winFrame, at: nil, symbol: "eye.fill")
+        }
+      }
+    }
     if isCropped {
       resp["crop"] = [nx1, ny1, nx2, ny2]
     }
@@ -1262,6 +1376,7 @@ DispatchQueue.global(qos: .userInitiated).async {
   setvbuf(stdin, nil, _IONBF, 0)
   var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
   var stopped = false
+  var observedEpoch: UInt64?
   while true {
     let ready = poll(&input, 1, stopped ? 1500 : 60000)
     if ready < 0 && errno == EINTR { continue }
@@ -1286,12 +1401,38 @@ DispatchQueue.global(qos: .userInitiated).async {
       }
       cmd = action
       if ["click", "drag", "scroll", "key", "type"].contains(cmd) {
+        if cooperative {
+          if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
+          guard observedEpoch != nil else {
+            emitJSON(["ok":false, "error":"human_input_before_dispatch_reobserve"])
+            continue
+          }
+          if focusWhenIdle {
+            let state = SafetyController.shared.activityState
+            guard state.quiet, observedEpoch == state.epoch else {
+              emitJSON(["ok":false, "error":"human_input_before_dispatch_reobserve"])
+              continue
+            }
+          }
+        }
         guard setWindowLocation != nil else {
           emitJSON(["ok": false, "error": "background_input_unsupported_on_this_macos"])
           continue
         }
         guard let target = BackgroundWindow(req) else {
           emitJSON(["ok": false, "error": "background_target_active_or_changed_reobserve"])
+          continue
+        }
+        let targetFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+        if cooperative && !focusWhenIdle && targetFrontmost {
+          let state = SafetyController.shared.activityState
+          guard state.quiet, observedEpoch == state.epoch else {
+            emitJSON(["ok":false, "error":"human_input_before_dispatch_reobserve"])
+            continue
+          }
+        }
+        if focusWhenIdle && !targetFrontmost {
+          emitJSON(["ok":false,"error":"cooperative_focus_changed_reobserve"])
           continue
         }
         window = target
@@ -1311,6 +1452,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       ])
 
     case "reset_abort":
+      if cooperative && SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       SafetyController.shared.resetAbort()
       if let t = req["hud"] as? String {
         HUD.shared.show(t, saveActive: true)
@@ -1405,6 +1547,14 @@ DispatchQueue.global(qos: .userInitiated).async {
       if let rawCrop = req["crop"] as? [NSNumber], rawCrop.count == 4 {
         cropNorm = rawCrop.map { $0.doubleValue }
       }
+      // Acquire focus only before an observation. Never activate between a
+      // verified frame and its action, or switch a user who is still working.
+      if focusWhenIdle, let id = reqPid, !bid.isEmpty, let app = findTargetApp(bid, pid: id),
+         !app.isActive, SafetyController.shared.activityState.quiet {
+        app.activate()
+        Thread.sleep(forTimeInterval: 0.25)
+      }
+      let epoch = SafetyController.shared.activityState.epoch
       let sem = DispatchSemaphore(value: 0)
       var out: [String: Any] = [:]
       Task {
@@ -1420,6 +1570,7 @@ DispatchQueue.global(qos: .userInitiated).async {
         sem.signal()
       }
       sem.wait()
+      observedEpoch = (out["ok"] as? Bool == true) ? epoch : nil
       emitJSON(out)
 
     case "move":
@@ -1503,15 +1654,36 @@ DispatchQueue.global(qos: .userInitiated).async {
     case "type":
       if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       let t = (req["text"] as? String) ?? ""
+      var previousApp: NSRunningApplication?
+      if let window, focusForType, !t.isEmpty {
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.processIdentifier != window.pid {
+          let state = SafetyController.shared.activityState
+          guard state.quiet, observedEpoch == state.epoch else {
+            emitJSON(["ok": false, "error": "human_input_before_dispatch_reobserve"])
+            continue
+          }
+          if let targetApp = NSRunningApplication(processIdentifier: window.pid) {
+            previousApp = front
+            targetApp.activate()
+            Thread.sleep(forTimeInterval: 0.14)
+          }
+        }
+      }
       SafetyController.shared.setBusy(true)
       if let window, !t.isEmpty {
         DispatchQueue.main.async { BackgroundCursor.shared.show(window, at: nil, symbol: "keyboard.fill") }
       }
       let ok = window.map { typeBackground(t, window: $0) } ?? performTypeText(t)
       SafetyController.shared.setBusy(false)
+      if let prev = previousApp, !prev.isTerminated {
+        Thread.sleep(forTimeInterval: 0.08)
+        prev.activate()
+      }
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "quit":
+      if backgroundMode { DispatchQueue.main.sync { BackgroundCursor.shared.hide() } }
       HUD.shared.hide()
       emitJSON(["ok": true])
       DispatchQueue.main.async { exit(0) }

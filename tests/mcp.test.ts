@@ -37,7 +37,7 @@ describe('ScreendiveMcpServer (single-package MCP entry)', () => {
 
       expect(replies.length).toBe(4)
       expect((replies[0].result as { serverInfo: { name: string; version: string } }).serverInfo.name).toBe('screendive')
-      expect((replies[0].result as { serverInfo: { version: string } }).serverInfo.version).toBe('0.1.6')
+      expect((replies[0].result as { serverInfo: { version: string } }).serverInfo.version).toBe('0.1.7')
       const listedTools = (replies[1].result as { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> }).tools
       expect(listedTools.length).toBe(MCP_TOOLS.length)
       expect(listedTools.find((t) => t.name === 'screendive_observe')?.inputSchema.properties).toHaveProperty('pid')
