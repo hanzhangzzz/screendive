@@ -11,6 +11,8 @@ let backgroundMode = CommandLine.arguments.contains("--background")
 // Opt-in for a visible, PID-bound workflow. Focus is not evidence of human input.
 let cooperative = backgroundMode && ProcessInfo.processInfo.environment["SCREENDIVE_COOPERATIVE"] == "1"
 let focusWhenIdle = cooperative && ProcessInfo.processInfo.environment["SCREENDIVE_FOCUS_ON_IDLE"] == "1"
+let focusForType = cooperative && ProcessInfo.processInfo.environment["SCREENDIVE_FOCUS_FOR_TYPE"] == "1"
+let persistentCursor = backgroundMode && ProcessInfo.processInfo.environment["SCREENDIVE_PERSISTENT_CURSOR"] == "1"
 let MAGIC_TAG: Int64 = 0x5344_4956  // "SDIV"
 
 final class SafetyController {
@@ -230,6 +232,7 @@ final class BackgroundCursor: NSView {
   private var lastPoint: CGPoint?
   private var pulseStart: TimeInterval = 0
   private var lastUpdate: TimeInterval = 0
+  private var lastLivenessCheck: TimeInterval = 0
   private var timer: Timer?
   private var symbol = "sparkles"
 
@@ -249,13 +252,21 @@ final class BackgroundCursor: NSView {
   }()
 
   func show(_ target: BackgroundWindow, at point: CGPoint?, symbol: String, pulse: Bool = false) {
+    showWindow(id: target.id, frame: target.frame, at: point, symbol: symbol, pulse: pulse)
+  }
+
+  func showWindow(id: CGWindowID, frame: CGRect, at point: CGPoint?, symbol: String, pulse: Bool = false) {
     guard !SafetyController.shared.aborted, let primary = NSScreen.screens.first else { return }
-    if lastWindow != target.id { lastPoint = nil }
-    lastWindow = target.id
+    if lastWindow != id { lastPoint = nil }
+    lastWindow = id
     if let point { lastPoint = point }
-    // Keyboard events carry the user's physical pointer location. Never follow it.
-    let pos = lastPoint ?? CGPoint(x: target.frame.midX, y: target.frame.minY + 16)
+    // Keyboard/observe events carry the user's physical pointer location. Never follow it.
+    let fallback = persistentCursor
+      ? CGPoint(x: max(frame.minX + 48, frame.maxX - 96), y: min(frame.maxY - 48, frame.minY + 96))
+      : CGPoint(x: frame.midX, y: frame.minY + 16)
+    let pos = lastPoint ?? fallback
     lastUpdate = ProcessInfo.processInfo.systemUptime
+    lastLivenessCheck = lastUpdate
     if pulse { pulseStart = lastUpdate } else if point != nil { pulseStart = 0 }
     self.symbol = symbol
     overlay.setFrameOrigin(NSPoint(x: pos.x - tip.x, y: primary.frame.maxY - pos.y - bounds.height + tip.y))
@@ -265,6 +276,22 @@ final class BackgroundCursor: NSView {
     if timer == nil {
       timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { _ in
         let now = ProcessInfo.processInfo.systemUptime
+        if SafetyController.shared.aborted { self.hide(); return }
+        if persistentCursor {
+          if self.pulseStart > 0 {
+            self.needsDisplay = true
+            if now - self.pulseStart >= 0.4 { self.pulseStart = 0 }
+          } else if now - self.lastLivenessCheck >= 1.0 {
+            self.lastLivenessCheck = now
+            if let winId = self.lastWindow {
+              let infos = CGWindowListCopyWindowInfo(.optionIncludingWindow, winId) as? [[String: Any]]
+              if infos?.first?[kCGWindowIsOnscreen as String] as? Bool != true {
+                self.hide(); return
+              }
+            }
+          }
+          return
+        }
         let elapsed = now - self.lastUpdate
         if elapsed >= 1.25 { self.hide(); return }
         if elapsed > 1 { self.overlay.alphaValue = (1.25 - elapsed) * 4 }
@@ -1308,7 +1335,16 @@ func captureAppRegion(
       "menuShortcuts": summary.menuShortcuts,
       "jpegBase64": (data as Data).base64EncodedString(),
     ]
-    if backgroundMode { resp["windowId"] = mainWin.windowID }
+    if backgroundMode {
+      let winId = mainWin.windowID
+      let winFrame = mainWin.frame
+      resp["windowId"] = winId
+      if persistentCursor {
+        DispatchQueue.main.async {
+          BackgroundCursor.shared.showWindow(id: winId, frame: winFrame, at: nil, symbol: "eye.fill")
+        }
+      }
+    }
     if isCropped {
       resp["crop"] = [nx1, ny1, nx2, ny2]
     }
@@ -1366,11 +1402,17 @@ DispatchQueue.global(qos: .userInitiated).async {
       cmd = action
       if ["click", "drag", "scroll", "key", "type"].contains(cmd) {
         if cooperative {
-          let state = SafetyController.shared.activityState
           if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
-          guard state.quiet, observedEpoch == state.epoch else {
+          guard observedEpoch != nil else {
             emitJSON(["ok":false, "error":"human_input_before_dispatch_reobserve"])
             continue
+          }
+          if focusWhenIdle {
+            let state = SafetyController.shared.activityState
+            guard state.quiet, observedEpoch == state.epoch else {
+              emitJSON(["ok":false, "error":"human_input_before_dispatch_reobserve"])
+              continue
+            }
           }
         }
         guard setWindowLocation != nil else {
@@ -1381,7 +1423,15 @@ DispatchQueue.global(qos: .userInitiated).async {
           emitJSON(["ok": false, "error": "background_target_active_or_changed_reobserve"])
           continue
         }
-        if focusWhenIdle, NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid {
+        let targetFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+        if cooperative && !focusWhenIdle && targetFrontmost {
+          let state = SafetyController.shared.activityState
+          guard state.quiet, observedEpoch == state.epoch else {
+            emitJSON(["ok":false, "error":"human_input_before_dispatch_reobserve"])
+            continue
+          }
+        }
+        if focusWhenIdle && !targetFrontmost {
           emitJSON(["ok":false,"error":"cooperative_focus_changed_reobserve"])
           continue
         }
@@ -1604,15 +1654,36 @@ DispatchQueue.global(qos: .userInitiated).async {
     case "type":
       if SafetyController.shared.aborted { emitJSON(abortedResponse()); continue }
       let t = (req["text"] as? String) ?? ""
+      var previousApp: NSRunningApplication?
+      if let window, focusForType, !t.isEmpty {
+        let front = NSWorkspace.shared.frontmostApplication
+        if front?.processIdentifier != window.pid {
+          let state = SafetyController.shared.activityState
+          guard state.quiet, observedEpoch == state.epoch else {
+            emitJSON(["ok": false, "error": "human_input_before_dispatch_reobserve"])
+            continue
+          }
+          if let targetApp = NSRunningApplication(processIdentifier: window.pid) {
+            previousApp = front
+            targetApp.activate()
+            Thread.sleep(forTimeInterval: 0.14)
+          }
+        }
+      }
       SafetyController.shared.setBusy(true)
       if let window, !t.isEmpty {
         DispatchQueue.main.async { BackgroundCursor.shared.show(window, at: nil, symbol: "keyboard.fill") }
       }
       let ok = window.map { typeBackground(t, window: $0) } ?? performTypeText(t)
       SafetyController.shared.setBusy(false)
+      if let prev = previousApp, !prev.isTerminated {
+        Thread.sleep(forTimeInterval: 0.08)
+        prev.activate()
+      }
       emitJSON(ok ? ["ok": true] : abortedResponse())
 
     case "quit":
+      if backgroundMode { DispatchQueue.main.sync { BackgroundCursor.shared.hide() } }
       HUD.shared.hide()
       emitJSON(["ok": true])
       DispatchQueue.main.async { exit(0) }
