@@ -12,8 +12,8 @@ GitHub 远端：`hanzhangzzz/screendive`；提交身份：`huajuan404 <258429709
   - **SDK 调用**：`import { ScreendiveEngine } from 'screendive/core'`。
 - **源码分层（单包内清晰隔离）**：
   - `native/macos/driver.swift` → 预编译随包分发于 `bin/screendive-macos`（~163 KB 原生守护进程）。
-  - `src/core/` — 核心引擎（`ScreenCaptureKit` 采集、64×64 帧差、`Qwen3-VL` 批量视觉定位路由、帧差死循环熔断器、应用安全黑名单）。
-  - `src/index.ts` — DSH Cordis 插件入口（`screendive_apps` / `screendive_observe` / `screendive_act` / `screendive_stop`）。
+  - `src/core/` — 核心引擎（`ScreenCaptureKit` 采集、64×64 帧差、`screendive_run` 单帧滑窗极速执行环、`Qwen3-VL` 批量视觉定位路由、帧差死循环熔断器、应用安全黑名单）。
+  - `src/index.ts` — DSH Cordis 插件入口（`screendive_apps` / `screendive_observe` / `screendive_act` / `screendive_run` / `screendive_stop`）。
   - `src/mcp.ts` & `src/cli.ts` — 标准 stdio MCP Server（自动兼容 NDJSON 与 `Content-Length` framing）与 `doctor` 诊断 CLI。
 
 ## 二、产品演进分期与不可违背的工程铁律（真机实测背书）
@@ -28,7 +28,7 @@ GitHub 远端：`hanzhangzzz/screendive`；提交身份：`huajuan404 <258429709
    - **帧差熔断防死循环**：每轮动作后比对 `frameDiff`，当画面几乎无变化（`< 0.85`）且模型企图重复相同坐标动作时，必须拦截并报出显式无变化提示，打破视觉模型的历史惯性幻觉。
 3. **路径与密钥规范**：
    - 可分发代码与构建产物严禁硬编码开发者主目录，统一使用相对 `import.meta.url` 或环境变量解析。
-   - 所有 API 密钥一律走环境变量（`SCREENDIVE_VLM_API_KEY` / `DASHSCOPE_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY`），绝不硬编码或写入日志。
+   - 所有 API 密钥一律走环境变量（`SCREENDIVE_RUNNER_API_KEY` / `SCREENDIVE_VLM_API_KEY` / `DASHSCOPE_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY`），绝不硬编码或写入日志。
 4. **品牌、SEO 与竞品对比基线规范**：
    - 主品牌与唯一包名使用 `screendive`，不将他人商标作为自身包名；
    - 在仓库简介、`README.md`、`package.json` 的 `description` 与 `keywords` 中合法使用指示性描述（*"Open-source OpenAI Skydive alternative for DeepSeek Harness (DSH) & MCP"*）承接搜索热度。

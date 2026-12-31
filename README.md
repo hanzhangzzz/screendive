@@ -103,18 +103,23 @@ Set `SCREENDIVE_COOPERATIVE=1` with `--background` for a client that handles use
 
 Set `SCREENDIVE_FOCUS_ON_IDLE=1` as well to allow the visible app to come forward before an observation following the quiet period. The driver still checks the captured process, window and bounds. Set `SCREENDIVE_PERSISTENT_CURSOR=1` to keep the non-activating virtual cursor visible on the observed background window until stop/quit, and `SCREENDIVE_FOCUS_FOR_TYPE=1` to borrow focus only during text typing and immediately restore the previous frontmost app. All cooperative options default to off.
 
-## Optional: Semantic VLM Grounding
+## Continuous Fast Runner (`screendive_run`) & Semantic VLM Grounding
 
-Screendive works out of the box using normalized `0..1000` coordinates overlaid onto every capture (`<5ms` local CoreGraphics grid). To unlock single-roundtrip semantic `target` grounding (~5px median accuracy on dense 24×24 icons), point it at any OpenAI-compatible VLM endpoint (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`):
+Outer coding agents (Claude Code, Codex, Cursor, DSH) often accumulate dozens of full-resolution screenshots in context and spend several seconds reasoning before every click. Whenever an OpenAI-compatible VLM key is present (`OPENROUTER_API_KEY`, `DASHSCOPE_API_KEY`, `SCREENDIVE_RUNNER_API_KEY`, or `SCREENDIVE_VLM_API_KEY`), **`screendive_run`** executes multi-step GUI sub-goals inside a tight in-process loop:
+
+- **Single-frame sliding window**: Sends only the latest `1120px` cyan `0..1000` gridded JPEG (`~70–100 KB`) plus a compact text action ledger—zero historical screenshot bloat and ~98% less upload traffic.
+- **Direct grid batching (no double-VLM hop)**: Batches 1–6 visible actions per turn directly in `0..1000` coordinates over a persistent keep-alive TLS connection (`~1.2–1.5s/turn`), while preserving `Pointer Quiet Period` and `Double-Esc` emergency stop.
+
+Screendive also works out of the box using normalized `0..1000` coordinates on `screendive_observe` / `screendive_act`, or optional semantic `target` grounding (`Qwen3-VL-30B-A3B` / `Qwen3-VL-8B`):
 
 ```bash
 # Auto-detected DashScope (low latency in CN):
 export DASHSCOPE_API_KEY="your-key"
 
-# Or any OpenAI-compatible endpoint (OpenRouter / local vLLM / LM Studio):
-export SCREENDIVE_VLM_API_KEY="your-key"
-export SCREENDIVE_VLM_BASE_URL="https://openrouter.ai/api/v1"
-export SCREENDIVE_VLM_MODEL="qwen/qwen3-vl-30b-a3b-instruct"
+# Or OpenRouter / any OpenAI-compatible endpoint:
+export OPENROUTER_API_KEY="your-key"
+# Optional fast-runner model override (defaults to google/gemini-3-flash-preview on OpenRouter, qwen3-vl-plus on DashScope):
+export SCREENDIVE_RUNNER_MODEL="google/gemini-3-flash-preview"
 ```
 
 ---

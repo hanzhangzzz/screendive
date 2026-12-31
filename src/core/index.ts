@@ -2,6 +2,16 @@ import { AccessPolicy, type AccessPolicyConfig } from './access.ts'
 import { MacOSDriver } from './driver.ts'
 import { groundTargetsBatch, resolveVlmEndpoint, type NormalizedPoint, type VlmConfig } from './grounding.ts'
 import { LoopBreaker } from './loop-breaker.ts'
+import {
+  parseRunnerDecision,
+  requestRunnerDecision,
+  resolveRunnerEndpoint,
+  type RunGoalOptions,
+  type RunGoalResult,
+  type RunnerConfig,
+  type RunnerDecision,
+  type RunnerTurnRecord,
+} from './runner.ts'
 
 export { AccessPolicy, BUILTIN_DENIED_BUNDLES, type AccessPolicyConfig } from './access.ts'
 export { MacOSDriver, resolveDefaultMacOSBinary, type DriverResponse } from './driver.ts'
@@ -14,6 +24,15 @@ export {
   type VlmConfig,
 } from './grounding.ts'
 export { LoopBreaker, type ActionSignature } from './loop-breaker.ts'
+export {
+  parseRunnerDecision,
+  resolveRunnerEndpoint,
+  type RunGoalOptions,
+  type RunGoalResult,
+  type RunnerConfig,
+  type RunnerDecision,
+  type RunnerTurnRecord,
+} from './runner.ts'
 
 export interface RunningAppInfo {
   readonly bundleId: string
@@ -136,6 +155,7 @@ export interface ScreendiveConfig {
   readonly maxDimension?: number
   readonly access?: AccessPolicyConfig
   readonly vlm?: VlmConfig
+  readonly runner?: RunnerConfig
 }
 
 export class ScreendiveEngine {
@@ -145,6 +165,7 @@ export class ScreendiveEngine {
   private readonly loopBreaker = new LoopBreaker()
   private readonly maxDimension: number
   private readonly vlmConfig: VlmConfig
+  private readonly runnerConfig: RunnerConfig
   private revision = 1
   private actionTurnCount = 0
   private lastCaptureByBundle = new Map<string, WindowObservation>()
@@ -157,6 +178,7 @@ export class ScreendiveEngine {
     this.access = new AccessPolicy(config.access)
     this.maxDimension = config.maxDimension ?? 1440
     this.vlmConfig = config.vlm ?? {}
+    this.runnerConfig = config.runner ?? {}
   }
 
   get currentRevision(): number {
@@ -165,6 +187,10 @@ export class ScreendiveEngine {
 
   get hasSemanticGrounding(): boolean {
     return resolveVlmEndpoint(this.vlmConfig) !== null
+  }
+
+  get hasFastRunner(): boolean {
+    return resolveRunnerEndpoint(this.runnerConfig, this.vlmConfig) !== null
   }
 
   async listApps(signal?: AbortSignal): Promise<AppsSnapshot> {
@@ -205,6 +231,8 @@ export class ScreendiveEngine {
       activate?: boolean
       fast?: boolean
       grid?: boolean
+      maxDimension?: number
+      quality?: number
       crop?: readonly [number, number, number, number]
       note?: string
       hud?: string
@@ -222,13 +250,15 @@ export class ScreendiveEngine {
     }
 
     if (!this.background && options.activate !== false) {
+      // Always pass fast:true on activate because capture right below collects AX summary when needed,
+      // avoiding duplicate ~600ms AX tree walks on a single observe().
       const actRes = await this.driver.request(
         {
           cmd: 'activate',
           bundleId,
           ...(targetPid !== undefined ? { pid: targetPid } : {}),
           launch: targetPid === undefined,
-          ...(options.fast ? { fast: true } : {}),
+          fast: true,
           hud: options.hud ?? `🟢 Screendive 观察窗口 (${targetLabel}${options.note ? ` · ${options.note}` : ''})... [动鼠让权 · 双击Esc急停]`,
         },
         options.signal,
@@ -248,7 +278,8 @@ export class ScreendiveEngine {
         cmd: 'capture',
         bundleId,
         ...(capturePid !== undefined ? { pid: capturePid } : {}),
-        maxDimension: this.maxDimension,
+        maxDimension: options.maxDimension ?? this.maxDimension,
+        ...(options.quality !== undefined ? { quality: options.quality } : {}),
         includeAX,
         grid: options.grid !== false,
         ...(isCropped ? { crop: options.crop } : {}),
@@ -302,7 +333,15 @@ export class ScreendiveEngine {
   async act(
     bundleId: string,
     actions: readonly ScreendiveAction[],
-    options: { pid?: number; expectedRevision?: number; note?: string; signal?: AbortSignal } = {},
+    options: {
+      pid?: number
+      expectedRevision?: number
+      note?: string
+      skipPreActivate?: boolean
+      captureMaxDimension?: number
+      captureQuality?: number
+      signal?: AbortSignal
+    } = {},
   ): Promise<ActBatchResult> {
     this.access.assertAllowed(bundleId)
     const targetPid = normalizePid(options.pid)
@@ -332,10 +371,12 @@ export class ScreendiveEngine {
         ...(targetPid !== undefined ? { pid: targetPid } : {}),
         activate: true,
         grid: !needsGrounding,
+        ...(options.captureMaxDimension !== undefined ? { maxDimension: options.captureMaxDimension } : {}),
+        ...(options.captureQuality !== undefined ? { quality: options.captureQuality } : {}),
         hud: `🟢 Screendive 视觉定位中 (${targetLabel})... [动鼠让权 · 双击Esc急停]`,
         signal: options.signal,
       })
-    } else if (!this.background) {
+    } else if (!this.background && !options.skipPreActivate) {
       const actRes = await this.driver.request(
         {
           cmd: 'activate',
@@ -439,7 +480,7 @@ export class ScreendiveEngine {
           resolvedNorm: [pt],
         })
         const nextIsWait = actions[i + 1]?.type === 'wait'
-        if (!nextIsWait) await sleep(i === actions.length - 1 ? 95 : 130)
+        if (!nextIsWait) await sleep(i === actions.length - 1 ? 65 : 85)
       } else if (act.type === 'drag') {
         let pFrom: NormalizedPoint
         let pTo: NormalizedPoint
@@ -623,6 +664,8 @@ export class ScreendiveEngine {
       ...(targetPid !== undefined ? { pid: targetPid } : {}),
       activate: false,
       fast: true,
+      ...(options.captureMaxDimension !== undefined ? { maxDimension: options.captureMaxDimension } : {}),
+      ...(options.captureQuality !== undefined ? { quality: options.captureQuality } : {}),
       ...(options.note ? { note: options.note } : {}),
       hud: `🟢 Screendive 步骤已完成 (${targetLabel})`,
       signal: options.signal,
@@ -648,6 +691,141 @@ export class ScreendiveEngine {
       ...(groundingModel ? { groundingModel } : {}),
       executionMs,
       after,
+    }
+  }
+
+  /**
+   * Execute a multi-step GUI goal continuously inside Screendive using a low-latency,
+   * single-frame sliding-window VLM loop (`screendive_run`).
+   * Eliminates outer-agent multi-screenshot context bloat, heavy thinking pauses, and double-VLM hops.
+   */
+  async run(
+    bundleId: string,
+    goal: string,
+    options: RunGoalOptions = {},
+  ): Promise<RunGoalResult> {
+    this.access.assertAllowed(bundleId)
+    const trimmedGoal = goal.trim()
+    if (!trimmedGoal) {
+      throw new Error('screendive_run requires a non-empty `goal`.')
+    }
+    const endpoint = resolveRunnerEndpoint(this.runnerConfig, this.vlmConfig, options.model)
+    if (!endpoint) {
+      throw new Error(
+        'screendive_run requires SCREENDIVE_RUNNER_API_KEY or SCREENDIVE_VLM_API_KEY (or DASHSCOPE_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY).',
+      )
+    }
+
+    const targetPid = normalizePid(options.pid)
+    const targetLabel = targetPid !== undefined ? `${bundleId} pid=${targetPid}` : bundleId
+    const maxTurns = Math.max(1, Math.min(30, Math.round(options.maxTurns ?? 12)))
+    const frameMaxDim = this.runnerConfig.frameMaxDimension ?? 1120
+    const frameQuality = this.runnerConfig.frameQuality ?? 0.75
+    const startRev = this.revision
+    const tRun0 = performance.now()
+
+    let obs = await this.observe(bundleId, {
+      ...(targetPid !== undefined ? { pid: targetPid } : {}),
+      activate: true,
+      maxDimension: frameMaxDim,
+      quality: frameQuality,
+      hud: `⚡ Screendive 连续执行启动 (${targetLabel})... [动鼠暂停 · 双击Esc急停]`,
+      signal: options.signal,
+    })
+
+    const history: RunnerTurnRecord[] = []
+    let totalVlmMs = 0
+    let totalExecMs = 0
+    let totalActions = 0
+    let promptTokens = 0
+    let completionTokens = 0
+    let status: RunGoalResult['status'] = 'max_turns'
+    let finalSummary = `Reached maxTurns (${maxTurns}) before explicit completion.`
+
+    for (let turn = 1; turn <= maxTurns; turn++) {
+      this.checkRevision(startRev)
+      const stepRes = await requestRunnerDecision({
+        obs,
+        goal: trimmedGoal,
+        history,
+        maxTurns,
+        turn,
+        endpoint,
+        signal: options.signal,
+      })
+      this.checkRevision(startRev)
+      totalVlmMs += stepRes.latencyMs
+      promptTokens += stepRes.promptTokens
+      completionTokens += stepRes.completionTokens
+
+      const { decision } = stepRes
+      if (decision.blocked) {
+        status = 'blocked'
+        finalSummary = decision.blocked
+        break
+      }
+
+      if (decision.done && decision.actions.length === 0) {
+        status = 'completed'
+        finalSummary = decision.summary ?? 'Goal visibly completed.'
+        break
+      }
+
+      const batchRes = await this.act(bundleId, decision.actions, {
+        ...(targetPid !== undefined ? { pid: targetPid } : {}),
+        expectedRevision: obs.revision,
+        skipPreActivate: true,
+        captureMaxDimension: frameMaxDim,
+        captureQuality: frameQuality,
+        ...(decision.summary ? { note: decision.summary } : {}),
+        signal: options.signal,
+      })
+      totalExecMs += batchRes.executionMs
+      totalActions += batchRes.executed.length
+      obs = batchRes.after
+
+      history.push({
+        turn,
+        vlmMs: stepRes.latencyMs,
+        execMs: batchRes.executionMs,
+        actions: batchRes.executed.map((e) => e.summary),
+        frameDiff: obs.frameDiff,
+        ...(decision.summary ? { note: decision.summary } : {}),
+        ...(obs.warning ? { warning: obs.warning } : {}),
+      })
+
+      if (decision.done && !obs.warning && turn === maxTurns) {
+        status = 'completed'
+        finalSummary = decision.summary ?? 'Goal completed on final turn.'
+        break
+      }
+    }
+
+    const finalObs = await this.observe(bundleId, {
+      ...(targetPid !== undefined ? { pid: targetPid } : {}),
+      activate: false,
+      fast: true,
+      hud:
+        status === 'completed'
+          ? `✅ Screendive 已完成 (${targetLabel})`
+          : `⚠️ Screendive 已暂停 (${targetLabel} · ${status})`,
+      signal: options.signal,
+    })
+
+    return {
+      status,
+      summary: finalSummary,
+      model: endpoint.model,
+      revision: this.revision,
+      turnsUsed: history.length,
+      actionsExecuted: totalActions,
+      totalWallMs: Math.round(performance.now() - tRun0),
+      totalVlmMs,
+      totalExecMs,
+      promptTokens,
+      completionTokens,
+      history,
+      final: finalObs,
     }
   }
 

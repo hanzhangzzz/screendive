@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { resolveVlmEndpoint, ScreendiveEngine } from './core/index.ts'
+import { resolveRunnerEndpoint, resolveVlmEndpoint, ScreendiveEngine } from './core/index.ts'
 import { ScreendiveMcpServer } from './mcp.ts'
 
 const args = process.argv.slice(2)
@@ -9,6 +9,7 @@ async function runDoctor(): Promise<void> {
   try {
     const snap = await engine.listApps()
     const vlm = resolveVlmEndpoint()
+    const runner = resolveRunnerEndpoint()
     const report = {
       ok: snap.accessibilityTrusted && snap.screenRecordingGranted,
       permissions: {
@@ -20,6 +21,12 @@ async function runDoctor(): Promise<void> {
         : {
             enabled: false,
             hint: 'Set SCREENDIVE_VLM_API_KEY (or DASHSCOPE_API_KEY / OPENROUTER_API_KEY) to enable high-precision semantic target grounding.',
+          },
+      fastRunner: runner
+        ? { enabled: true, baseUrl: runner.baseUrl, model: runner.model }
+        : {
+            enabled: false,
+            hint: 'Set SCREENDIVE_RUNNER_API_KEY or OPENROUTER_API_KEY / DASHSCOPE_API_KEY to enable continuous screendive_run execution.',
           },
       visibleDesktopApps: snap.apps.length,
     }

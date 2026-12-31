@@ -35,10 +35,11 @@ export const Config: z<Config> = z.object({
 
 const SYSTEM_GUIDANCE = [
   'For native macOS desktop GUI tasks, use the `screendive_*` tools directly.',
-  '1) Every screenshot from `screendive_observe` and `screendive_act` includes a normalized `0..1000` cyan coordinate ruler (major lines every 100, dashed midlines every 50). Use `screendive_observe` to inspect a window initially (or with optional `crop: [x1, y1, x2, y2]` if a small control is hard to read).',
-  '2) `screendive_act` executes 1–8 sequential actions (`click`, `drag`, `scroll`, `key`, `type`, `wait`) in one call and automatically returns the updated window screenshot. Batch clearly visible deterministic steps together when appropriate.',
-  '3) Compound conveniences: `key` accepts optional `x, y` (click before pressing); `type` accepts optional `x, y, count, selectAll, submit` and uses direct Unicode events in background mode. Background mode requires a running inactive app. Check the screenshot because some controls ignore background events. `scroll` accepts either wheel lines (`|dy| <= 30`) or pixel deltas (`|dy| > 30`).',
-  '4) Stop immediately if the user triggers Double-Esc emergency stop.',
+  '1) For multi-step UI workflows (2+ clicks/edits), PREFER `screendive_run` (when fastRunnerActive is true) so Screendive’s built-in low-latency sliding-window loop executes and verifies steps continuously without multi-second pauses between clicks.',
+  '2) Every screenshot from `screendive_observe` and `screendive_act` includes a normalized `0..1000` cyan coordinate ruler (major lines every 100, dashed midlines every 50). Use `screendive_observe` to inspect a window initially (or with optional `crop: [x1, y1, x2, y2]` if a small control is hard to read).',
+  '3) `screendive_act` executes 1–8 sequential actions (`click`, `drag`, `scroll`, `key`, `type`, `wait`) in one call and automatically returns the updated window screenshot. Batch clearly visible deterministic steps together when appropriate.',
+  '4) Compound conveniences: `key` accepts optional `x, y` (click before pressing); `type` accepts optional `x, y, count, selectAll, submit` and uses direct Unicode events in background mode. Background mode requires a running inactive app. Check the screenshot because some controls ignore background events. `scroll` accepts either wheel lines (`|dy| <= 30`) or pixel deltas (`|dy| > 30`).',
+  '5) Stop immediately if the user triggers Double-Esc emergency stop.',
 ].join(' ')
 
 interface SavedShotRef {
@@ -130,6 +131,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           accessibilityTrusted: { type: 'boolean', required: true },
           screenRecordingGranted: { type: 'boolean', required: true },
           semanticGroundingActive: { type: 'boolean', required: true },
+          fastRunnerActive: { type: 'boolean', required: true },
           revision: { type: 'integer', required: true },
           apps: {
             type: 'array',
@@ -157,6 +159,7 @@ export function apply(ctx: Context, config: Config = {}): void {
         accessibilityTrusted: snap.accessibilityTrusted,
         screenRecordingGranted: snap.screenRecordingGranted,
         semanticGroundingActive: engine.hasSemanticGrounding,
+        fastRunnerActive: engine.hasFastRunner,
         revision: engine.currentRevision,
         apps: snap.apps.map((a) => ({ ...a })),
       }
@@ -345,6 +348,98 @@ export function apply(ctx: Context, config: Config = {}): void {
         executionMs: res.executionMs,
         groundingLatencyMs: res.groundingLatencyMs,
         summary: formatObservationSummary(res.after),
+        ...(shot ? { shot } : {}),
+      }
+    },
+  }))
+
+  ctx.tools.register(defineTool({
+    name: 'screendive_run',
+    description: 'Continuously execute and verify a multi-step GUI goal on a macOS app using Screendive’s low-latency sliding-window VLM loop (~1.2s/turn, action-batched, zero historical image bloat). Prefer this over repeated single-step screendive_act calls.',
+    parameters: {
+      bundleId: { type: 'string', required: true, description: 'Target macOS application bundleId.' },
+      pid: { type: 'number', description: 'Optional exact macOS process ID (PID) to disambiguate multiple instances.' },
+      goal: { type: 'string', required: true, description: 'Clear GUI sub-goal to accomplish on the target window.' },
+      maxTurns: { type: 'number', description: 'Maximum fast-runner VLM turns (default 12, range 1..30).' },
+      model: { type: 'string', description: 'Optional fast VLM model override.' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', required: true },
+          summary: { type: 'string', required: true },
+          model: { type: 'string', required: true },
+          revision: { type: 'integer', required: true },
+          turnsUsed: { type: 'integer', required: true },
+          actionsExecuted: { type: 'integer', required: true },
+          totalWallMs: { type: 'integer', required: true },
+          totalVlmMs: { type: 'integer', required: true },
+          totalExecMs: { type: 'integer', required: true },
+          trace: { type: 'array', required: true, items: { type: 'string' } },
+          finalSummary: { type: 'string', required: true },
+          shot: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              attachmentId: { type: 'string', required: true },
+              mediaType: { type: 'string', required: true },
+              width: { type: 'integer', required: true },
+              height: { type: 'integer', required: true },
+              bytes: { type: 'integer', required: true },
+            },
+          },
+        },
+      },
+      render: (_args, value) => {
+        const v = value as unknown as {
+          status: string
+          summary: string
+          model: string
+          turnsUsed: number
+          actionsExecuted: number
+          totalWallMs: number
+          totalVlmMs: number
+          totalExecMs: number
+          trace: string[]
+          finalSummary: string
+          shot?: SavedShotRef
+        }
+        const header = [
+          `status=${v.status} (${v.model}) | turns=${v.turnsUsed}, actions=${v.actionsExecuted} | wall=${v.totalWallMs}ms (vlm=${v.totalVlmMs}ms, exec=${v.totalExecMs}ms)`,
+          `summary: ${v.summary}`,
+          ...v.trace,
+          v.finalSummary,
+        ].join('\n')
+        return renderWithScreenshot(v.shot, header)
+      },
+    },
+    timeoutMs: Math.max(timeoutMs, 180_000),
+    isConcurrencySafe: () => false,
+    async execute(args, exec) {
+      const parsed = args as { bundleId: string; pid?: number; goal: string; maxTurns?: number; model?: string }
+      const res = await engine.run(parsed.bundleId, parsed.goal, {
+        ...(parsed.pid !== undefined ? { pid: parsed.pid } : {}),
+        ...(parsed.maxTurns !== undefined ? { maxTurns: parsed.maxTurns } : {}),
+        ...(parsed.model ? { model: parsed.model } : {}),
+        signal: exec.signal,
+      })
+      const shot = await saveJpegAttachment(res.final)
+      return {
+        status: res.status,
+        summary: res.summary,
+        model: res.model,
+        revision: res.revision,
+        turnsUsed: res.turnsUsed,
+        actionsExecuted: res.actionsExecuted,
+        totalWallMs: res.totalWallMs,
+        totalVlmMs: res.totalVlmMs,
+        totalExecMs: res.totalExecMs,
+        trace: res.history.map(
+          (h) => `  #${h.turn} (vlm=${h.vlmMs}ms, exec=${h.execMs}ms, diff=${h.frameDiff}): ${h.actions.join(' -> ')}`,
+        ),
+        finalSummary: formatObservationSummary(res.final),
         ...(shot ? { shot } : {}),
       }
     },

@@ -618,6 +618,12 @@ func currentMouseQuartz() -> CGPoint {
   CGEvent(source: nil)?.location ?? .zero
 }
 
+func adaptiveMoveDuration(from start: CGPoint, to dst: CGPoint, capMs: Int) -> Int {
+  let dist = hypot(dst.x - start.x, dst.y - start.y)
+  if dist < 2 { return 0 }
+  return max(32, min(capMs, Int((dist * 0.28).rounded())))
+}
+
 func smoothMove(to dst: CGPoint, durationMs: Int = 180) -> Bool {
   guard SafetyController.shared.waitReady() else { return false }
   let start = currentMouseQuartz()
@@ -626,7 +632,7 @@ func smoothMove(to dst: CGPoint, durationMs: Int = 180) -> Bool {
     SafetyController.shared.resetHumanAnchor(dst)
     return true
   }
-  let steps = max(6, min(40, durationMs / 8))
+  let steps = max(4, min(40, durationMs / 8))
   let stepSleep = Double(durationMs) / 1000.0 / Double(steps)
   let src = CGEventSource(stateID: .hidSystemState)
 
@@ -674,7 +680,8 @@ func waitAvoidAccidentalDoubleClick(at pt: CGPoint) {
 }
 
 func performClick(at pt: CGPoint, right: Bool = false, count: Int = 1, mods: [String] = [], window: BackgroundWindow?) -> Bool {
-  guard window != nil || smoothMove(to: pt, durationMs: 110) else { return false }
+  let moveMs = window == nil ? adaptiveMoveDuration(from: currentMouseQuartz(), to: pt, capMs: 105) : 0
+  guard window != nil || moveMs == 0 || smoothMove(to: pt, durationMs: moveMs) else { return false }
   let src = CGEventSource(stateID: window == nil ? .hidSystemState : .privateState)
   let btn: CGMouseButton = right ? .right : .left
   let downType: CGEventType = right ? .rightMouseDown : .leftMouseDown
@@ -778,7 +785,8 @@ func performDrag(points: [CGPoint], durationMs: Int = 420, window: BackgroundWin
 
 func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32, window: BackgroundWindow?) -> Bool {
   if window == nil, let targetPt = pt {
-    guard smoothMove(to: targetPt, durationMs: 90) else { return false }
+    let moveMs = adaptiveMoveDuration(from: currentMouseQuartz(), to: targetPt, capMs: 85)
+    guard moveMs == 0 || smoothMove(to: targetPt, durationMs: moveMs) else { return false }
   } else {
     guard SafetyController.shared.waitReady() else { return false }
   }
@@ -1008,8 +1016,30 @@ func listRegularApps() -> [[String: Any]] {
     }
 }
 
+final class MenuShortcutCache {
+  static let shared = MenuShortcutCache()
+  private let lock = NSLock()
+  private var byPid: [pid_t: (ts: CFAbsoluteTime, items: [String])] = [:]
+  private let ttl: CFAbsoluteTime = 30.0
+
+  func get(_ pid: pid_t) -> [String]? {
+    lock.lock(); defer { lock.unlock() }
+    guard let entry = byPid[pid], CFAbsoluteTimeGetCurrent() - entry.ts < ttl else { return nil }
+    return entry.items
+  }
+
+  func set(_ pid: pid_t, items: [String]) {
+    lock.lock()
+    byPid[pid] = (CFAbsoluteTimeGetCurrent(), items)
+    lock.unlock()
+  }
+}
+
 func collectAXSummary(_ pid: pid_t) -> (hints: [String], menuShortcuts: [String], windowFrames: [[Double]]) {
   let axApp = AXUIElementCreateApplication(pid)
+  // Prevent sluggish or hung Accessibility responders from stalling capture for hundreds of ms
+  AXUIElementSetMessagingTimeout(axApp, 0.08)
+  let deadline = CFAbsoluteTimeGetCurrent() + 0.075
   var hints: [String] = []
   var frames: [[Double]] = []
   var shortcuts: [String] = []
@@ -1018,7 +1048,7 @@ func collectAXSummary(_ pid: pid_t) -> (hints: [String], menuShortcuts: [String]
   if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &wv) == .success,
      let wins = wv as? [AXUIElement] {
     func walk(_ el: AXUIElement, _ d: Int) {
-      if d > 10 || hints.count >= 45 { return }
+      if d > 7 || hints.count >= 40 || CFAbsoluteTimeGetCurrent() >= deadline { return }
       for k in [kAXTitleAttribute as String, kAXDescriptionAttribute as String, kAXValueAttribute as String] {
         var sv: CFTypeRef?
         if AXUIElementCopyAttributeValue(el, k as CFString, &sv) == .success,
@@ -1030,10 +1060,13 @@ func collectAXSummary(_ pid: pid_t) -> (hints: [String], menuShortcuts: [String]
       var cv: CFTypeRef?
       if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cv) == .success,
          let ch = cv as? [AXUIElement] {
-        for c in ch { walk(c, d + 1) }
+        for c in ch.prefix(32) {
+          if CFAbsoluteTimeGetCurrent() >= deadline { break }
+          walk(c, d + 1)
+        }
       }
     }
-    for w in wins {
+    for w in wins.prefix(4) {
       var fv: CFTypeRef?
       if AXUIElementCopyAttributeValue(w, "AXFrame" as CFString, &fv) == .success {
         var r = CGRect.zero
@@ -1045,30 +1078,39 @@ func collectAXSummary(_ pid: pid_t) -> (hints: [String], menuShortcuts: [String]
     }
   }
 
-  var mbVal: CFTypeRef?
-  if AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &mbVal) == .success, let mb = mbVal {
-    func walkMenu(_ el: AXUIElement, _ prefix: String, _ d: Int) {
-      if d > 4 || shortcuts.count >= 40 { return }
-      var tv: CFTypeRef?
-      let title = (AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &tv) == .success ? (tv as? String) : nil) ?? ""
-      if title == "Apple" { return }
-      var cmdVal: CFTypeRef?
-      let cmd = (AXUIElementCopyAttributeValue(el, "AXMenuItemCmdChar" as CFString, &cmdVal) == .success ? (cmdVal as? String) : nil) ?? ""
-      let path = prefix.isEmpty ? title : (title.isEmpty ? prefix : "\(prefix) > \(title)")
-      if !cmd.isEmpty, !title.isEmpty {
-        var enVal: CFTypeRef?
-        let enabled = (AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enVal) == .success ? (enVal as? Bool) : nil) ?? true
-        if enabled {
-          shortcuts.append("\(path) [Cmd+\(cmd)]")
+  if let cachedShortcuts = MenuShortcutCache.shared.get(pid) {
+    shortcuts = cachedShortcuts
+  } else {
+    let menuDeadline = CFAbsoluteTimeGetCurrent() + 0.085
+    var mbVal: CFTypeRef?
+    if AXUIElementCopyAttributeValue(axApp, kAXMenuBarAttribute as CFString, &mbVal) == .success, let mb = mbVal {
+      func walkMenu(_ el: AXUIElement, _ prefix: String, _ d: Int) {
+        if d > 4 || shortcuts.count >= 40 || CFAbsoluteTimeGetCurrent() >= menuDeadline { return }
+        var tv: CFTypeRef?
+        let title = (AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &tv) == .success ? (tv as? String) : nil) ?? ""
+        if title == "Apple" { return }
+        var cmdVal: CFTypeRef?
+        let cmd = (AXUIElementCopyAttributeValue(el, "AXMenuItemCmdChar" as CFString, &cmdVal) == .success ? (cmdVal as? String) : nil) ?? ""
+        let path = prefix.isEmpty ? title : (title.isEmpty ? prefix : "\(prefix) > \(title)")
+        if !cmd.isEmpty, !title.isEmpty {
+          var enVal: CFTypeRef?
+          let enabled = (AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &enVal) == .success ? (enVal as? Bool) : nil) ?? true
+          if enabled {
+            shortcuts.append("\(path) [Cmd+\(cmd)]")
+          }
+        }
+        var cv: CFTypeRef?
+        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cv) == .success,
+           let ch = cv as? [AXUIElement] {
+          for c in ch {
+            if CFAbsoluteTimeGetCurrent() >= menuDeadline { break }
+            walkMenu(c, path, d + 1)
+          }
         }
       }
-      var cv: CFTypeRef?
-      if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &cv) == .success,
-         let ch = cv as? [AXUIElement] {
-        for c in ch { walkMenu(c, path, d + 1) }
-      }
+      walkMenu(mb as! AXUIElement, "", 0)
+      MenuShortcutCache.shared.set(pid, items: shortcuts)
     }
-    walkMenu(mb as! AXUIElement, "", 0)
   }
 
   return (hints, shortcuts, frames)
@@ -1221,6 +1263,7 @@ func captureAppRegion(
   bundleId: String,
   targetPid: pid_t? = nil,
   maxDimension: Double,
+  jpegQuality: Double = 0.84,
   outPath: String?,
   includeAX: Bool = true,
   drawGrid: Bool = true,
@@ -1315,7 +1358,8 @@ func captureAppRegion(
     guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
       return ["ok": false, "error": "jpeg_encode_failed"]
     }
-    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.88]
+    let clampedQuality = max(0.45, min(0.95, jpegQuality))
+    let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: clampedQuality]
     CGImageDestinationAddImage(dest, outImg, opts as CFDictionary)
     CGImageDestinationFinalize(dest)
 
@@ -1540,6 +1584,7 @@ DispatchQueue.global(qos: .userInitiated).async {
       let bid = (req["bundleId"] as? String) ?? ""
       let reqPid = (req["pid"] as? NSNumber).map { pid_t($0.int32Value) }
       let maxDim = (req["maxDimension"] as? NSNumber)?.doubleValue ?? 1344.0
+      let jpegQuality = (req["quality"] as? NSNumber)?.doubleValue ?? 0.84
       let outPath = req["path"] as? String
       let includeAX = (req["includeAX"] as? Bool) ?? true
       let drawGrid = (req["grid"] as? Bool) ?? true
@@ -1562,6 +1607,7 @@ DispatchQueue.global(qos: .userInitiated).async {
           bundleId: bid,
           targetPid: reqPid,
           maxDimension: maxDim,
+          jpegQuality: jpegQuality,
           outPath: outPath,
           includeAX: includeAX,
           drawGrid: drawGrid,
