@@ -235,7 +235,7 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.tools.register(defineTool({
     name: 'screendive_act',
-    description: 'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app and return the updated 1440px cyan-grid screenshot. Supports compound `key` (optional x,y to click before pressing) and compound `type` (optional x,y,count,selectAll,submit).',
+    description: 'Execute 1 to 24 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app and return the updated 1440px cyan-grid screenshot. Supports compound `key` (optional x,y to click before pressing) and compound `type` (optional x,y,count,selectAll,submit).',
     parameters: {
       bundleId: { type: 'string', required: true, description: 'Target macOS application bundleId.' },
       pid: { type: 'number', description: 'Optional exact macOS process ID (PID) to disambiguate multiple running instances of the same bundleId.' },
@@ -244,7 +244,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       actions: {
         type: 'array',
         required: true,
-        description: '1 to 8 ordered actions executed sequentially in one batch.',
+        description: '1 to 24 ordered actions executed sequentially in one batch.',
         items: {
           type: 'object',
           additionalProperties: true,
@@ -355,12 +355,12 @@ export function apply(ctx: Context, config: Config = {}): void {
 
   ctx.tools.register(defineTool({
     name: 'screendive_run',
-    description: 'Continuously execute and verify a multi-step GUI goal on a macOS app using Screendive’s low-latency sliding-window VLM loop (~1.2s/turn, action-batched, zero historical image bloat). Prefer this over repeated single-step screendive_act calls.',
+    description: 'Autonomous inner VLM loop primarily for non-vision / text-only models (or when explicitly requested). Multimodal vision models that can see the 0..1000 cyan-grid screenshots directly should prefer batched `screendive_act` (1..24 actions/turn) to avoid double-VLM latency.',
     parameters: {
       bundleId: { type: 'string', required: true, description: 'Target macOS application bundleId.' },
       pid: { type: 'number', description: 'Optional exact macOS process ID (PID) to disambiguate multiple instances.' },
-      goal: { type: 'string', required: true, description: 'Clear GUI sub-goal to accomplish on the target window.' },
-      maxTurns: { type: 'number', description: 'Maximum fast-runner VLM turns (default 12, range 1..30).' },
+      goal: { type: 'string', required: true, description: 'Focused GUI sub-goal for this stage with clear visual stopping criteria.' },
+      maxTurns: { type: 'number', description: 'Maximum fast-runner VLM turns for this sub-goal (default 8, recommended 4..8 per stage, range 1..30).' },
       model: { type: 'string', description: 'Optional fast VLM model override.' },
     },
     output: {

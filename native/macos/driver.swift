@@ -791,26 +791,40 @@ func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32, window: BackgroundWind
     guard SafetyController.shared.waitReady() else { return false }
   }
   let src = CGEventSource(stateID: window == nil ? .hidSystemState : .privateState)
-  // Native hardware wheel .line pulses calibrated to macOS QtQuick/Electron/Cocoa (~10px per wheel line):
-  // - Small magnitudes (<= 30) are sent directly as wheel lines.
-  // - Larger magnitudes (> 30) are converted from pixel deltas (~1 line per 10px, capped at 240 lines ~= 2400px)
-  //   so a single scroll(dy: -1500) scrolls the requested ~1500px instead of being damped 4x-13x.
-  let toLines: (Int) -> Int = { val in
+  // Continuous pixel-accurate trackpad scroll (`units: .pixel` sets `NSEvent.hasPreciseScrollingDeltas = true`,
+  // `scrollingDeltaY = exact logical points`, and `deltaY = points / 10` for legacy line-scroll views):
+  // - Small shorthand magnitudes (<= 30) are treated as wheel lines (~24pt per line).
+  // - Larger magnitudes (> 30) are delivered 1:1 as logical point deltas (capped at 3600pt per action),
+  //   eliminating the 10x damping of `units: .line` where `scrollingDeltaY` equals raw line count.
+  let toPixels: (Int) -> Int = { val in
     if val == 0 { return 0 }
     let mag: Int
     if abs(val) <= 30 {
-      mag = abs(val)
+      mag = abs(val) * 24
     } else {
-      mag = max(3, min(240, Int((Double(abs(val)) / 10.0).rounded())))
+      mag = min(3600, abs(val))
     }
     return val > 0 ? mag : -mag
   }
-  let totalLineX = toLines(Int(dx))
-  let totalLineY = toLines(Int(dy))
-  let maxLines = max(abs(totalLineX), abs(totalLineY))
-  let pulses = max(1, min(20, Int(ceil(Double(maxLines) / 12.0))))
-  var remX = totalLineX
-  var remY = totalLineY
+  let totalPxX = toPixels(Int(dx))
+  let totalPxY = toPixels(Int(dy))
+  let maxPx = max(abs(totalPxX), abs(totalPxY))
+  if maxPx == 0 { return true }
+  let pulses = max(2, min(18, Int(ceil(Double(maxPx) / 80.0))))
+  let targetLoc = pt ?? (window.map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) })
+
+  // Emit authentic macOS trackpad phase lifecycle (.began -> .changed... -> .ended)
+  // so QtQuick (QNSView), Chromium, WebKit, and AppKit honor exact 1:1 pixel scrollingDeltaY
+  // instead of falling back to 10x-damped discrete wheel line deltas when phase == .none.
+  if let beginEv = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0) {
+    beginEv.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+    beginEv.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(CGScrollPhase.began.rawValue))
+    if window != nil, let loc = targetLoc { beginEv.location = loc }
+    postTagged(beginEv, window: window)
+  }
+
+  var remX = totalPxX
+  var remY = totalPxY
   for i in 0..<pulses {
     if !SafetyController.shared.waitReady() { return false }
     let left = pulses - i
@@ -818,14 +832,23 @@ func performScroll(at pt: CGPoint?, dx: Int32, dy: Int32, window: BackgroundWind
     let stepY = left == 1 ? remY : Int((Double(remY) / Double(left)).rounded())
     remX -= stepX
     remY -= stepY
-    guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .line, wheelCount: 2, wheel1: Int32(stepY), wheel2: Int32(stepX), wheel3: 0) else {
+    guard let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: Int32(stepY), wheel2: Int32(stepX), wheel3: 0) else {
       return false
     }
-    if let window { ev.location = pt ?? CGPoint(x: window.frame.midX, y: window.frame.midY) }
+    ev.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+    ev.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(CGScrollPhase.changed.rawValue))
+    if window != nil, let loc = targetLoc { ev.location = loc }
     postTagged(ev, window: window)
     if i < pulses - 1 {
-      Thread.sleep(forTimeInterval: 0.01)
+      Thread.sleep(forTimeInterval: 0.008)
     }
+  }
+
+  if let endEv = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0) {
+    endEv.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+    endEv.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(CGScrollPhase.ended.rawValue))
+    if window != nil, let loc = targetLoc { endEv.location = loc }
+    postTagged(endEv, window: window)
   }
   return true
 }
