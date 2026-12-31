@@ -347,8 +347,8 @@ export class ScreendiveEngine {
     const targetPid = normalizePid(options.pid)
     const targetKey = targetPid !== undefined ? `${bundleId}#${targetPid}` : bundleId
     const targetLabel = targetPid !== undefined ? `${bundleId} pid=${targetPid}` : bundleId
-    if (actions.length === 0 || actions.length > 8) {
-      throw new Error(`Screendive action batch must contain 1 to 8 actions (received ${actions.length}).`)
+    if (actions.length === 0 || actions.length > 24) {
+      throw new Error(`Screendive action batch must contain 1 to 24 actions (received ${actions.length}).`)
     }
     if (options.expectedRevision !== undefined && options.expectedRevision !== this.revision) {
       throw new Error(
@@ -661,9 +661,45 @@ export class ScreendiveEngine {
       } else if (act.type === 'wait') {
         const ms = Math.max(50, Math.min(10_000, Math.round(act.ms)))
         await this.driver.request({ cmd: 'status', text: stepHud }, options.signal)
-        await sleep(ms)
+        let waitedMs = 0
+        if (ms >= 1800 && i === actions.length - 1) {
+          let sawMajorTransition = false
+          const stepMs = 800
+          while (waitedMs < ms) {
+            const chunk = Math.min(stepMs, ms - waitedMs)
+            await sleep(chunk)
+            waitedMs += chunk
+            this.checkRevision(startRev)
+            if (waitedMs >= ms) break
+            const probe = await this.driver.request(
+              {
+                cmd: 'capture',
+                bundleId,
+                ...(targetPid !== undefined ? { pid: targetPid } : {}),
+                maxDimension: 640,
+                quality: 0.55,
+              },
+              options.signal,
+            )
+            if (probe.ok) {
+              const d = Number(probe.frameDiff ?? 0)
+              if (d >= 5.5) {
+                sawMajorTransition = true
+              } else if (sawMajorTransition && d >= 0 && d < 0.25) {
+                break
+              }
+            }
+          }
+        } else {
+          await sleep(ms)
+          waitedMs = ms
+        }
         this.loopBreaker.reset(targetKey)
-        executed.push({ index: i, type: 'wait', summary: `wait(${ms}ms)` })
+        executed.push({
+          index: i,
+          type: 'wait',
+          summary: waitedMs < ms ? `wait(${waitedMs}ms/${ms}ms settled)` : `wait(${ms}ms)`,
+        })
       }
     }
 
@@ -680,8 +716,8 @@ export class ScreendiveEngine {
       signal: options.signal,
     })
 
-    const hasTextOrKey = actions.some((a) => a.type === 'type' || a.type === 'key')
-    if (!hasTextOrKey && afterRaw.frameDiff >= 0 && afterRaw.frameDiff < 0.08) {
+    const hasTextKeyOrWait = actions.some((a) => a.type === 'type' || a.type === 'key' || a.type === 'wait')
+    if (!hasTextKeyOrWait && afterRaw.frameDiff >= 0 && afterRaw.frameDiff < 0.08) {
       warnings.push(
         `Post-action frameDiff is near zero (${afterRaw.frameDiff}): UI did not visibly change. Read the cyan 0..1000 coordinate ruler closely or call screendive_observe with crop:[x1,y1,x2,y2] to inspect the target before retrying.`,
       )
@@ -727,7 +763,7 @@ export class ScreendiveEngine {
 
     const targetPid = normalizePid(options.pid)
     const targetLabel = targetPid !== undefined ? `${bundleId} pid=${targetPid}` : bundleId
-    const maxTurns = Math.max(1, Math.min(30, Math.round(options.maxTurns ?? 12)))
+    const maxTurns = Math.max(1, Math.min(30, Math.round(options.maxTurns ?? 8)))
     const frameMaxDim = this.runnerConfig.frameMaxDimension ?? 1120
     const frameQuality = this.runnerConfig.frameQuality ?? 0.75
     const startRev = this.revision

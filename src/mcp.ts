@@ -65,7 +65,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'screendive_act',
     description:
-      'Execute 1 to 8 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app (by bundleId and optional exact `pid`) and return the updated 1440px cyan 0..1000 ruler-grid screenshot. Supports compound `key` (optional x,y to click before pressing), compound `type` (optional x,y,count,selectAll,submit; ASCII via keystrokes, non-ASCII/CJK via clipboard paste), and adaptive `scroll` (wheel lines if |dy|<=30, pixel deltas if |dy|>30). Coordinates use normalized 0..1000 values across the captured window, OR pass semantic `target` / `fromTarget`+`toTarget` for optional VLM grounding.',
+      'Execute 1 to 24 sequential GUI actions (click, drag, scroll, key, type, wait) on a macOS app (by bundleId and optional exact `pid`) and return the updated 1440px cyan 0..1000 ruler-grid screenshot. Supports compound `key` (optional x,y to click before pressing), compound `type` (optional x,y,count,selectAll,submit; ASCII via keystrokes, non-ASCII/CJK via clipboard paste), and 1:1 pixel-accurate trackpad `scroll` (wheel lines if |dy|<=30, exact logical point deltas if |dy|>30). Coordinates use normalized 0..1000 values across the captured window, OR pass semantic `target` / `fromTarget`+`toTarget` for optional VLM grounding.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -88,7 +88,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         actions: {
           type: 'array',
           minItems: 1,
-          maxItems: 8,
+          maxItems: 24,
           items: {
             type: 'object',
             required: ['type'],
@@ -129,7 +129,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'screendive_run',
     description:
-      'Execute a multi-step GUI sub-goal continuously on a macOS app using Screendive’s built-in low-latency, single-frame sliding-window VLM loop (`~1.2s/turn`, action-batched, zero historical screenshot bloat, Double-Esc & mouse-pause safe). PREFER `screendive_run` over repeated manual `screendive_act` round-trips whenever a goal spans 2+ UI interactions so actions flow continuously like Skydive.',
+      'Autonomous inner VLM loop primarily for non-vision / text-only MCP clients (or when explicitly requested by the user). If you are a multimodal vision model (Codex, Claude, Gemini, etc.) that can see the returned 0..1000 cyan-grid screenshots directly, DO NOT call `screendive_run` — use `screendive_observe` + batched `screendive_act` (1..24 actions per turn) directly to avoid double-VLM round-trips and preserve full visual accuracy.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -147,11 +147,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         goal: {
           type: 'string',
           description:
-            'Clear, self-contained GUI sub-goal to accomplish and verify on the target app window.',
+            'Focused, self-contained GUI sub-goal for this stage (specify clear visual stopping criteria so you can verify the returned screenshot before destructive edits or final export).',
         },
         maxTurns: {
           type: 'integer',
-          description: 'Maximum fast-runner VLM turns (default 12, range 1..30).',
+          description: 'Maximum fast-runner VLM turns for this sub-goal (default 8, recommended 4..8 per stage, range 1..30).',
         },
         model: {
           type: 'string',

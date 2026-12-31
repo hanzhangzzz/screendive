@@ -258,7 +258,7 @@ export function parseRunnerDecision(raw: string): RunnerDecision {
   const actions = rawActions
     .map(sanitizeAction)
     .filter((a): a is ScreendiveAction => a !== null)
-    .slice(0, 8)
+    .slice(0, 16)
 
   const blocked = typeof obj.blocked === 'string' && obj.blocked.trim() ? obj.blocked.trim() : undefined
   const summary =
@@ -296,7 +296,7 @@ const FAST_RUNNER_SYSTEM_PROMPT = [
   '   - {"type":"type","x":400,"y":200,"text":"value","selectAll":true,"submit":false,"note":"fill field"} (x,y clicks to focus before typing; keep "submit":false inside inspector fields or modal dialogs because Return triggers the dialog default OK/Export button prematurely; only set "submit":true for search/URL/chat bars)',
   '   - {"type":"key","key":"return"|"escape"|"tab"|"backspace"|"a"|"b"|"e"|...,"mods":["cmd"|"shift"|"alt"|"ctrl"],"x":400,"y":200,"note":"shortcut"}',
   '   - {"type":"drag","x1":200,"y1":300,"x2":600,"y2":700,"note":"drag item"} (prefer drag when placing media/transitions/text cards onto a timeline or dragging sliders/canvas elements)',
-  '   - {"type":"scroll","x":880,"y":500,"dx":0,"dy":-1500,"note":"scroll pane down"} (ALWAYS pass x,y directly inside the target scrollable pane! dy>30 uses pixel delta: negative dy scrolls down, e.g. dy:-1200 to -2200 scrolls ~1 full inspector page; avoid tiny dy like -50 or -100)',
+  '   - {"type":"scroll","x":880,"y":500,"dx":0,"dy":-550,"note":"scroll pane down"} (ALWAYS pass x,y directly inside the target scrollable pane! dy>30 uses exact 1:1 logical pixel delta: negative dy scrolls down, e.g. dy:-500 to -800 scrolls ~1 inspector page)',
   '   - {"type":"wait","ms":3000,"note":"wait for export"} (use when a progress bar or render spinner is visibly running)',
   '3. BATCHING & HARD STOP AT UNSEEN UI: Batch 2 to 5 deterministic actions together ONLY when EVERY target control in the batch is ALREADY visible on the CURRENT screenshot (e.g. clicking visible calculator buttons, focusing a visible field and typing, dragging visible sliders).',
   '   HARD STOP RULE: Whenever an action opens or switches to UI whose child coordinates are NOT yet visible on this screenshot — clicking a dropdown/popup button (aspect ratio, color picker, menu), switching a tab, pressing a dialog shortcut (Cmd+E, Cmd+O), clicking an Export/Save confirm button — OR before executing a destructive delete/backspace after a split/cut (you MUST visually verify the split segments and playhead/selection on the next frame before pressing backspace/delete!), stop the batch so that action is the LAST action in `actions`. NEVER guess coordinates inside an unopened popup, tab, or modal.',
