@@ -25,32 +25,49 @@ export class LoopBreaker {
   ): { blocked: boolean; warning?: string } {
     const prev = this.lastByBundle.get(bundleId)
     const isDrag = nextAction.kind === 'drag'
-    const diffThreshold = isDrag ? 0.08 : 0.06
+    const isScroll = nextAction.kind === 'scroll'
+    const diffThreshold = isScroll ? 0.25 : isDrag ? 0.08 : 0.06
     const frameUnchanged = frameDiff >= 0 && frameDiff < diffThreshold
 
     if (prev && frameUnchanged && prev.sig.kind === nextAction.kind) {
-      if (
+      const bothCoordlessScroll =
+        isScroll &&
+        prev.sig.x === undefined &&
+        prev.sig.y === undefined &&
+        nextAction.x === undefined &&
+        nextAction.y === undefined
+      const hasCoords =
         prev.sig.x !== undefined &&
         prev.sig.y !== undefined &&
         nextAction.x !== undefined &&
         nextAction.y !== undefined
-      ) {
-        const dist = Math.hypot(nextAction.x - prev.sig.x, nextAction.y - prev.sig.y)
-        const radius = isDrag ? 28 : 14
+
+      if (bothCoordlessScroll || hasCoords) {
+        const dist = hasCoords
+          ? Math.hypot(nextAction.x! - prev.sig.x!, nextAction.y! - prev.sig.y!)
+          : 0
+        const radius = isScroll ? 40 : isDrag ? 28 : 14
         if (dist <= radius) {
           const count = prev.unchangedCount + 1
           this.lastByBundle.set(bundleId, { sig: nextAction, unchangedCount: count })
+          const locLabel = hasCoords
+            ? `near (${Math.round(nextAction.x!)}, ${Math.round(nextAction.y!)})`
+            : 'without explicit pane coordinates'
           if (count >= 2) {
             return {
               blocked: true,
-              warning: isDrag
-                ? `Frame-Diff Loop Breaker blocked repeated drag near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) after ${count} near-zero changes (frameDiff=${frameDiff}). Try clicking the target directly, editing a numeric field, or using a different coordinate.`
-                : `Frame-Diff Loop Breaker blocked repeated click near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) after ${count} near-zero changes (frameDiff=${frameDiff}). Re-check the coordinate ruler or try an alternative interaction.`,
+              warning: isScroll
+                ? `Frame-Diff Loop Breaker blocked repeated scroll ${locLabel} after ${count} near-zero changes (frameDiff=${frameDiff}). Move (x, y) directly over the scrollable content pane, use a larger pixel delta (e.g. dy: -1500), or stop scrolling if the pane reached its end.`
+                : isDrag
+                  ? `Frame-Diff Loop Breaker blocked repeated drag ${locLabel} after ${count} near-zero changes (frameDiff=${frameDiff}). Try clicking the target directly, editing a numeric field, or using a different coordinate.`
+                  : `Frame-Diff Loop Breaker blocked repeated click ${locLabel} after ${count} near-zero changes (frameDiff=${frameDiff}). Re-check the coordinate ruler or try an alternative interaction.`,
             }
           }
           return {
             blocked: false,
-            warning: `Previous ${nextAction.kind} near (${Math.round(nextAction.x)}, ${Math.round(nextAction.y)}) caused near-zero change (frameDiff=${frameDiff}). Verify coordinates carefully before repeating.`,
+            warning: isScroll
+              ? `Previous scroll ${locLabel} caused minimal change (frameDiff=${frameDiff}). Ensure (x, y) is inside the scrollable pane and use pixel deltas like dy: -1200 to -2000, or stop if at the end of the pane.`
+              : `Previous ${nextAction.kind} ${locLabel} caused near-zero change (frameDiff=${frameDiff}). Verify coordinates carefully before repeating.`,
           }
         }
       }

@@ -537,6 +537,14 @@ export class ScreendiveEngine {
           screenXY = normToScreen(act.x, act.y)
           resolved = [{ x: act.x, y: act.y }]
         }
+        const scrollLoop = this.loopBreaker.checkAndRecord(targetKey, baseObs.frameDiff, {
+          kind: 'scroll',
+          ...(resolved?.[0] ? { x: resolved[0].x, y: resolved[0].y } : {}),
+        })
+        if (scrollLoop.warning) warnings.push(scrollLoop.warning)
+        if (scrollLoop.blocked) {
+          throw new Error(scrollLoop.warning!)
+        }
         const res = await input(
           {
             cmd: 'scroll',
@@ -548,10 +556,11 @@ export class ScreendiveEngine {
           options.signal,
         )
         this.assertDriverOk(res)
+        const atPrefix = resolved?.[0] ? `@${resolved[0].x},${resolved[0].y} ` : ''
         executed.push({
           index: i,
           type: 'scroll',
-          summary: `scroll(dx=${act.dx ?? 0},dy=${act.dy})`,
+          summary: `scroll(${atPrefix}dx=${act.dx ?? 0},dy=${act.dy})`,
           ...(resolved ? { resolvedNorm: resolved } : {}),
         })
         const nextIsWait = actions[i + 1]?.type === 'wait'
@@ -771,28 +780,47 @@ export class ScreendiveEngine {
         break
       }
 
-      const batchRes = await this.act(bundleId, decision.actions, {
-        ...(targetPid !== undefined ? { pid: targetPid } : {}),
-        expectedRevision: obs.revision,
-        skipPreActivate: true,
-        captureMaxDimension: frameMaxDim,
-        captureQuality: frameQuality,
-        ...(decision.summary ? { note: decision.summary } : {}),
-        signal: options.signal,
-      })
-      totalExecMs += batchRes.executionMs
-      totalActions += batchRes.executed.length
-      obs = batchRes.after
+      try {
+        const batchRes = await this.act(bundleId, decision.actions, {
+          ...(targetPid !== undefined ? { pid: targetPid } : {}),
+          expectedRevision: obs.revision,
+          skipPreActivate: true,
+          captureMaxDimension: frameMaxDim,
+          captureQuality: frameQuality,
+          ...(decision.summary ? { note: decision.summary } : {}),
+          signal: options.signal,
+        })
+        totalExecMs += batchRes.executionMs
+        totalActions += batchRes.executed.length
+        obs = batchRes.after
 
-      history.push({
-        turn,
-        vlmMs: stepRes.latencyMs,
-        execMs: batchRes.executionMs,
-        actions: batchRes.executed.map((e) => e.summary),
-        frameDiff: obs.frameDiff,
-        ...(decision.summary ? { note: decision.summary } : {}),
-        ...(obs.warning ? { warning: obs.warning } : {}),
-      })
+        history.push({
+          turn,
+          vlmMs: stepRes.latencyMs,
+          execMs: batchRes.executionMs,
+          actions: batchRes.executed.map((e) => e.summary),
+          frameDiff: obs.frameDiff,
+          ...(decision.summary ? { note: decision.summary } : {}),
+          ...(obs.warning ? { warning: obs.warning } : {}),
+        })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!msg.includes('Frame-Diff Loop Breaker blocked')) {
+          throw err
+        }
+        const targetKey = targetPid !== undefined ? `${bundleId}#${targetPid}` : bundleId
+        this.loopBreaker.reset(targetKey)
+        obs = { ...obs, warning: msg }
+        history.push({
+          turn,
+          vlmMs: stepRes.latencyMs,
+          execMs: 0,
+          actions: ['blocked_by_loop_breaker'],
+          frameDiff: obs.frameDiff,
+          ...(decision.summary ? { note: decision.summary } : {}),
+          warning: msg,
+        })
+      }
 
       if (decision.done && !obs.warning && turn === maxTurns) {
         status = 'completed'

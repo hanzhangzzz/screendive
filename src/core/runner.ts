@@ -287,19 +287,20 @@ const FAST_RUNNER_SYSTEM_PROMPT = [
   'Rules:',
   '1. Output ONLY a single compact JSON object, no markdown fences, no commentary:',
   '   {"done":false,"summary":"short step label","actions":[...]}',
-  '   or when the CURRENT screenshot already visibly proves the goal is complete:',
+  '   or ONLY when every requirement of Goal has been executed AND the CURRENT screenshot visibly confirms final completion:',
   '   {"done":true,"summary":"what was achieved","actions":[]}',
   '   or if blocked by login/CAPTCHA/2FA/permission/missing prerequisite outside the goal:',
   '   {"done":false,"blocked":"exact reason","actions":[]}',
   '2. Action schemas (coordinates MUST be 0..1000 integers read directly from the cyan grid; NEVER output `target` strings):',
   '   - {"type":"click","x":500,"y":300,"button":"left"|"right","count":1|2,"mods":["cmd"],"note":"label"}',
-  '   - {"type":"type","x":400,"y":200,"text":"value","selectAll":true,"submit":true,"note":"fill field"} (x,y clicks to focus before typing)',
-  '   - {"type":"key","key":"return"|"escape"|"tab"|"a"|"s"|...,"mods":["cmd"|"shift"|"alt"|"ctrl"],"x":400,"y":200,"note":"shortcut"}',
-  '   - {"type":"drag","x1":200,"y1":300,"x2":600,"y2":700,"note":"drag item"}',
-  '   - {"type":"scroll","x":500,"y":500,"dx":0,"dy":-8,"note":"scroll down"} (negative dy scrolls down)',
-  '   - {"type":"wait","ms":500,"note":"wait for render"} (only when a progress spinner is visible)',
-  '3. CONTINUITY & BATCHING: Whenever 2 to 6 deterministic steps operate on controls ALREADY visible on this screen (e.g. clicking multiple buttons/digits, focusing fields and typing, pressing shortcuts), batch them together in `actions` in one turn! Stop the batch right when an action opens a new dialog/menu/page you cannot see yet.',
-  '4. Never set "done":true in the same turn as unexecuted actions — set "done":false so the post-action frame verifies completion. If the previous turn reported `frameDiff near zero`, your click missed or the control is disabled: adjust (x,y) carefully or use a menu shortcut instead of repeating the identical coordinates.',
+  '   - {"type":"type","x":400,"y":200,"text":"value","selectAll":true,"submit":false,"note":"fill field"} (x,y clicks to focus before typing; keep "submit":false inside inspector fields or modal dialogs because Return triggers the dialog default OK/Export button prematurely; only set "submit":true for search/URL/chat bars)',
+  '   - {"type":"key","key":"return"|"escape"|"tab"|"backspace"|"a"|"b"|"e"|...,"mods":["cmd"|"shift"|"alt"|"ctrl"],"x":400,"y":200,"note":"shortcut"}',
+  '   - {"type":"drag","x1":200,"y1":300,"x2":600,"y2":700,"note":"drag item"} (prefer drag when placing media/transitions/text cards onto a timeline or dragging sliders/canvas elements)',
+  '   - {"type":"scroll","x":880,"y":500,"dx":0,"dy":-1500,"note":"scroll pane down"} (ALWAYS pass x,y directly inside the target scrollable pane! dy>30 uses pixel delta: negative dy scrolls down, e.g. dy:-1200 to -2200 scrolls ~1 full inspector page; avoid tiny dy like -50 or -100)',
+  '   - {"type":"wait","ms":3000,"note":"wait for export"} (use when a progress bar or render spinner is visibly running)',
+  '3. BATCHING & HARD STOP AT UNSEEN UI: Batch 2 to 5 deterministic actions together ONLY when EVERY target control in the batch is ALREADY visible on the CURRENT screenshot (e.g. clicking visible calculator buttons, focusing a visible field and typing, dragging visible sliders).',
+  '   HARD STOP RULE: Whenever an action opens or switches to UI whose child coordinates are NOT yet visible on this screenshot — clicking a dropdown/popup button (aspect ratio, color picker, menu), switching a tab, pressing a dialog shortcut (Cmd+E, Cmd+O), clicking an Export/Save confirm button — OR before executing a destructive delete/backspace after a split/cut (you MUST visually verify the split segments and playhead/selection on the next frame before pressing backspace/delete!), stop the batch so that action is the LAST action in `actions`. NEVER guess coordinates inside an unopened popup, tab, or modal.',
+  '4. COMPLETION & RECOVERY: Never set "done":true in the same turn as unexecuted actions, and never set "done":true while a setup modal is still unsubmitted or a progress bar is still running (wait until the explicit completion screen appears). Check `Executed turns so far` to track all sub-steps of Goal without skipping or repeating completed steps. If `frameDiff` was near zero, adjust (x,y) carefully instead of repeating identical coordinates.',
 ].join('\n')
 
 export async function requestRunnerDecision(params: {
@@ -330,9 +331,10 @@ export async function requestRunnerDecision(params: {
   }
   if (history.length > 0) {
     ctxLines.push('Executed turns so far:')
-    for (const h of history.slice(-8)) {
+    for (const h of history.slice(-22)) {
+      const label = h.note ? ` [${h.note}]` : ''
       ctxLines.push(
-        `  #${h.turn}: [${h.actions.join(' -> ')}] -> frameDiff=${h.frameDiff}${h.warning ? ` (WARNING: ${h.warning})` : ''}`,
+        `  #${h.turn}${label}: [${h.actions.join(' -> ')}] -> frameDiff=${h.frameDiff}${h.warning ? ` (WARNING: ${h.warning})` : ''}`,
       )
     }
   }
@@ -376,7 +378,7 @@ export async function requestRunnerDecision(params: {
           model: endpoint.model,
           messages: baseMessages,
           temperature: 0.0,
-          max_tokens: 360,
+          max_tokens: 512,
           ...(includeExtras ? vendorExtras : {}),
         }),
         signal: controller.signal,

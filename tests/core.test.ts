@@ -62,6 +62,17 @@ describe('LoopBreaker (Frame-Diff guard)', () => {
     expect(third.blocked).toBe(true)
     expect(third.warning).toMatch(/blocked repeated drag/)
   })
+
+  it('warns on 2nd ineffective scroll and blocks 3rd repeated scroll on stalled pane', () => {
+    const lb = new LoopBreaker()
+    expect(lb.checkAndRecord('com.lemon.lvpro', -1, { kind: 'scroll', x: 880, y: 500 }).blocked).toBe(false)
+    const second = lb.checkAndRecord('com.lemon.lvpro', 0.12, { kind: 'scroll', x: 885, y: 505 })
+    expect(second.blocked).toBe(false)
+    expect(second.warning).toMatch(/minimal change/)
+    const third = lb.checkAndRecord('com.lemon.lvpro', 0.08, { kind: 'scroll', x: 882, y: 502 })
+    expect(third.blocked).toBe(true)
+    expect(third.warning).toMatch(/blocked repeated scroll/)
+  })
 })
 
 describe('VLM Batch Grounding parser & endpoint routing', () => {
