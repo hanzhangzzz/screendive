@@ -7,6 +7,8 @@ import {
   MacOSDriver,
   resolveDefaultMacOSBinary,
   parseBatchPointsFromText,
+  parseRunnerDecision,
+  resolveRunnerEndpoint,
   resolveVlmEndpoint,
   ScreendiveEngine,
 } from '../src/core/index.ts'
@@ -215,6 +217,103 @@ describe('stop lifecycle', () => {
       expect(await exited).toEqual([0, null])
     } finally {
       if (proc.exitCode === null) proc.kill()
+    }
+  })
+})
+
+describe('Fast Runner (screendive_run sliding-window loop)', () => {
+  it('parses batched action decisions, clamps coordinates, and handles done/blocked states', () => {
+    const raw = '```json\n{"done":false,"summary":"focus and type","actions":[{"type":"click","x":"1050","y":"-10","note":"box"},{"type":"type","text":"hello","selectAll":true,"submit":true}]}}\n```'
+    const dec = parseRunnerDecision(raw)
+    expect(dec.done).toBe(false)
+    expect(dec.summary).toBe('focus and type')
+    expect(dec.actions).toEqual([
+      { type: 'click', x: 1000, y: 0, note: 'box' },
+      { type: 'type', text: 'hello', selectAll: true, submit: true },
+    ])
+
+    const doneDec = parseRunnerDecision('{"done":true,"summary":"all set","actions":[]}')
+    expect(doneDec).toEqual({ done: true, summary: 'all set', actions: [] })
+
+    const blockedDec = parseRunnerDecision('{"done":false,"blocked":"CAPTCHA detected","actions":[]}')
+    expect(blockedDec).toEqual({ done: false, blocked: 'CAPTCHA detected', actions: [] })
+  })
+
+  it('selects low-latency fast defaults per provider and respects SCREENDIVE_RUNNER_MODEL', () => {
+    const prev = { ...process.env }
+    try {
+      delete process.env.SCREENDIVE_RUNNER_API_KEY
+      delete process.env.SCREENDIVE_RUNNER_BASE_URL
+      delete process.env.SCREENDIVE_RUNNER_MODEL
+      delete process.env.SCREENDIVE_VLM_API_KEY
+      delete process.env.SCREENDIVE_VLM_BASE_URL
+      delete process.env.SCREENDIVE_VLM_MODEL
+      delete process.env.DASHSCOPE_API_KEY
+      process.env.OPENROUTER_API_KEY = 'sk-or-test'
+
+      const orEp = resolveRunnerEndpoint()
+      expect(orEp?.baseUrl).toBe('https://openrouter.ai/api/v1')
+      expect(orEp?.model).toBe('google/gemini-3-flash-preview')
+
+      process.env.SCREENDIVE_RUNNER_MODEL = 'google/gemini-3.5-flash-lite'
+      expect(resolveRunnerEndpoint()?.model).toBe('google/gemini-3.5-flash-lite')
+    } finally {
+      process.env = prev
+    }
+  })
+
+  it('executes multi-turn batches with single-frame sliding window and verifies completion', async () => {
+    const driver = vi.spyOn(MacOSDriver.prototype, 'request').mockResolvedValue({
+      ok: true,
+      pid: 77,
+      windowId: 9,
+      region: [0, 0, 800, 600],
+      imageSize: [800, 600],
+      bytes: 12000,
+      frameDiff: 6.5,
+      axHints: ['Calculator'],
+      menuShortcuts: [],
+      jpegBase64: 'ZmFrZQ==',
+    })
+
+    const fetchPayloads: Array<Record<string, unknown>> = []
+    let turnCall = 0
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      fetchPayloads.push(body)
+      turnCall += 1
+      const reply =
+        turnCall === 1
+          ? '{"done":false,"summary":"enter 12+34","actions":[{"type":"click","x":200,"y":400,"note":"1"},{"type":"type","text":"2+34","submit":true}]}'
+          : '{"done":true,"summary":"result 46 displayed","actions":[]}'
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: reply } }],
+          usage: { prompt_tokens: 1200, completion_tokens: 45 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }) as typeof fetch)
+
+    const engine = new ScreendiveEngine({
+      mode: 'background',
+      runner: { apiKey: 'sk-or-test', baseUrl: 'https://openrouter.ai/api/v1' },
+    })
+    try {
+      const res = await engine.run('com.apple.calculator', 'Calculate 12 + 34')
+      expect(res.status).toBe('completed')
+      expect(res.turnsUsed).toBe(1)
+      expect(res.actionsExecuted).toBe(2)
+      expect(res.promptTokens).toBe(2400)
+      // Verify sliding window: even on turn 2, only 1 image_url block is sent (no accumulated image history!)
+      expect(fetchPayloads.length).toBe(2)
+      const turn2Msgs = fetchPayloads[1].messages as Array<{ content: unknown }>
+      const userParts = turn2Msgs[1].content as Array<{ type: string }>
+      expect(userParts.filter((p) => p.type === 'image_url').length).toBe(1)
+    } finally {
+      fetchSpy.mockRestore()
+      driver.mockRestore()
+      await engine.dispose()
     }
   })
 })

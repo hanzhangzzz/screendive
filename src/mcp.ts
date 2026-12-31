@@ -127,6 +127,40 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: 'screendive_run',
+    description:
+      'Execute a multi-step GUI sub-goal continuously on a macOS app using Screendive’s built-in low-latency, single-frame sliding-window VLM loop (`~1.2s/turn`, action-batched, zero historical screenshot bloat, Double-Esc & mouse-pause safe). PREFER `screendive_run` over repeated manual `screendive_act` round-trips whenever a goal spans 2+ UI interactions so actions flow continuously like Skydive.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['bundleId', 'goal'],
+      properties: {
+        bundleId: {
+          type: 'string',
+          description: 'Target macOS application bundleId, e.g. com.apple.calculator or com.apple.Notes.',
+        },
+        pid: {
+          type: 'integer',
+          description:
+            'Optional exact macOS process ID (PID) to disambiguate multiple running instances of the same bundleId.',
+        },
+        goal: {
+          type: 'string',
+          description:
+            'Clear, self-contained GUI sub-goal to accomplish and verify on the target app window.',
+        },
+        maxTurns: {
+          type: 'integer',
+          description: 'Maximum fast-runner VLM turns (default 12, range 1..30).',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional fast VLM model override (defaults to SCREENDIVE_RUNNER_MODEL or provider fast default).',
+        },
+      },
+    },
+  },
+  {
     name: 'screendive_stop',
     description: 'Immediately stop any active Screendive sequence and bump the task revision.',
     inputSchema: {
@@ -179,7 +213,7 @@ export class ScreendiveMcpServer {
               },
               serverInfo: {
                 name: 'screendive',
-                version: '0.1.7',
+                version: '0.1.8',
               },
             },
           }
@@ -238,6 +272,7 @@ export class ScreendiveMcpServer {
               {
                 ...snap,
                 semanticGroundingActive: this.engine.hasSemanticGrounding,
+                fastRunnerActive: this.engine.hasFastRunner,
                 revision: this.engine.currentRevision,
               },
               null,
@@ -291,6 +326,35 @@ export class ScreendiveMcpServer {
         content: [
           { type: 'text', text },
           { type: 'image', data: res.after.jpegBase64, mimeType: 'image/jpeg' },
+        ],
+      }
+    }
+
+    if (toolName === 'screendive_run') {
+      const bundleId = String(args.bundleId ?? '')
+      const goal = String(args.goal ?? '')
+      const pid = typeof args.pid === 'number' ? args.pid : undefined
+      const maxTurns = typeof args.maxTurns === 'number' ? args.maxTurns : undefined
+      const model = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined
+      const res = await this.engine.run(bundleId, goal, {
+        ...(pid !== undefined ? { pid } : {}),
+        ...(maxTurns !== undefined ? { maxTurns } : {}),
+        ...(model ? { model } : {}),
+      })
+      const traceLines = res.history.map(
+        (h) => `  #${h.turn} (vlm=${h.vlmMs}ms, exec=${h.execMs}ms, diff=${h.frameDiff}): ${h.actions.join(' -> ')}`,
+      )
+      const text = [
+        `status: ${res.status} | model: ${res.model} | turns: ${res.turnsUsed} | actions: ${res.actionsExecuted}`,
+        `timing: wall=${res.totalWallMs}ms (vlm=${res.totalVlmMs}ms, exec=${res.totalExecMs}ms) | tokens: in=${res.promptTokens}, out=${res.completionTokens}`,
+        `summary: ${res.summary}`,
+        ...(traceLines.length > 0 ? ['trace:', ...traceLines] : []),
+        formatObsText(res.final),
+      ].join('\n')
+      return {
+        content: [
+          { type: 'text', text },
+          { type: 'image', data: res.final.jpegBase64, mimeType: 'image/jpeg' },
         ],
       }
     }

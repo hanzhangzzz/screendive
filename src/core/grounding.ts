@@ -186,6 +186,7 @@ export async function groundTargetsBatch(
         ],
         temperature: 0.0,
         max_tokens: Math.max(128, targets.length * 48),
+        ...(endpoint.baseUrl.includes('openrouter.ai') ? { provider: { sort: 'latency' } } : {}),
       }),
       signal: controller.signal,
     })
